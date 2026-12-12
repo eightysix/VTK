@@ -395,9 +395,11 @@ Applied in this branch:
   derivative-cross NaN guard), §2.3 (MV9 uses the center+6-neighbor blanking
   helper), §2.4 (skip distances derived from `evalStep`), §2.5
   (`sampleVolumeTexel` swizzle; `fc_gradNearest` uses the RG8-aware scalar
-  helper), §2.7 (grid traversal limited to `COMPOSITE_BLEND`), §2.8 (RTT
-  `tStart` measures from `rayOrigin` to the clipped entry), §2.9 (fast
-  specular skip gated to `shininess >= 10`), §2.11 (`srcIdx` widened to
+  helper), §2.6 (finite projective-`w` guards in the five screen-offset vertex
+  paths and a zero-derivative `lineDerivativeNormal` fallback; the GL-parity
+  items are unchanged), §2.7 (grid traversal limited to `COMPOSITE_BLEND`),
+  §2.8 (RTT `tStart` measures from `rayOrigin` to the clipped entry), §2.9
+  (fast specular skip gated to `shininess >= 10`), §2.11 (`srcIdx` widened to
   `size_t`).
 - Performance: §3.1 (no-depth glyph Tri/Line pipelines), §3.2 (one shared
   scalar/density gradient between gradient opacity and shading in both MV9
@@ -415,8 +417,6 @@ Items marked **GL parity** were intentionally left matching
 ## Still Not Applied
 
 - §1.6 `fc_segHop` batch/gap re-sync (output-safe missed optimization).
-- §2.6 `w > 0` guards in the five projected-position vertex paths and the
-  zero-derivative `lineDerivativeNormal` guard.
 - §3.2 reducing the 48 live `s##_j` values / MV9 register pressure.
 - §3.3 SIMD-group atomics (paused: the earlier SIMD experiment crashed under
   `VTK_METAL_TEST_MM_SEG=1` and was reverted).
@@ -438,5 +438,6 @@ The suites pass, but these applied fixes are not directly exercised:
 - §1.7 descending rectilinear grids.
 - §2.4 non-identity (`volumeToTexture`) skip math.
 - §2.8 parallel projection combined with clipping in the RTT path.
+- §2.6 primitives crossing the camera plane and zero-derivative line fragments.
 - §2.9 low-shininess volume specular.
 - §3.2 gradient opacity + shading + `ComputeNormalFromOpacity` combinations.

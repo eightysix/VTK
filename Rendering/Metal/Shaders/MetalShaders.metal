@@ -275,6 +275,13 @@ inline bool isBlanked(float3 pos, float3 halfStep, texture3d<float> tex, float m
   return anyCell || anyPoint;
 }
 
+// Projective screen-space offsets divide by w; primitives crossing the camera
+// plane can reach w == 0. Keep the original sign for normal values and clamp
+// only the near-zero case so the offset stays finite instead of Inf/NaN.
+inline float safeProjectedW(float w) {
+  return (fabs(w) > 1e-6f) ? w : 1e-6f;
+}
+
 // ---------------------------------------------------------------------------
 // Shared Shader Helper Functions
 // ---------------------------------------------------------------------------
@@ -635,7 +642,7 @@ vertex VertexOut vertex_main_indexed(uint vertex_id [[vertex_id]],
     const float4x4 mvp = scene.projectionMatrix * scene.viewMatrix * scene.modelMatrix;
     for (int j = 0; j < 3; ++j) {
       float4 clip = mvp * float4(float3(triPos[vertex_id * 3 + j]), 1.0);
-      float2 ndc = clip.xy / clip.w;
+      float2 ndc = clip.xy / safeProjectedW(clip.w);
       eW[j] = scene.viewport.zw * (0.5 * ndc + 0.5);   // y-up window coords
     }
     out.ePos0 = eW[0];
@@ -873,12 +880,18 @@ inline float3 lineDerivativeNormal(float3 viewPos)
 {
   float3 fdx = dfdx(viewPos);
   float3 fdy = dfdy(viewPos);
-  float scale = 1.0 / length(abs(fdx) + abs(fdy));
+  float derivLen = length(abs(fdx) + abs(fdy));
+  // Zero/thin derivatives (fragments on a silhouette or degenerate line) would
+  // otherwise divide by zero and normalize a zero vector.
+  if (derivLen < 1e-12) return float3(0.0, 0.0, 1.0);
+  float scale = 1.0 / derivLen;
   fdx *= scale;
   fdy *= scale;
   float addOrSubtract = (dot(fdx, fdy) >= 0.0) ? 1.0 : -1.0;
   float3 lineVec = addOrSubtract * fdy + fdx;
-  return normalize(cross(float3(lineVec.y, -lineVec.x, 0.0), lineVec));
+  float3 axis = cross(float3(lineVec.y, -lineVec.x, 0.0), lineVec);
+  float axisLen = length(axis);
+  return axisLen > 1e-12 ? axis / axisLen : float3(0.0, 0.0, 1.0);
 }
 
 // 1px line variant of fragment_main: honors the kSceneFlagLinesUnlit scene flag
@@ -1261,7 +1274,7 @@ vertex PointShapedVertexOut vertex_point_shaped_main(
   float4 clipPos = scene.projectionMatrix * viewPos;
 
   float2 resolution = scene.viewport.zw;
-  float2 screenPos = resolution * (0.5 * clipPos.xy / clipPos.w + 0.5);
+  float2 screenPos = resolution * (0.5 * clipPos.xy / safeProjectedW(clipPos.w) + 0.5);
   float2 corner = tri_verts[vertex_id];
   float2 expanded = screenPos + 0.5 * scene.pointSize * corner;
 
@@ -1462,8 +1475,8 @@ vertex LineVertexOut vertex_thick_line_main(
   float4 p1_DC = scene.projectionMatrix * scene.viewMatrix * scene.modelMatrix * float4(p1_MC, 1.0);
 
   float2 resolution = scene.viewport.zw;
-  float2 p0_screen = resolution * (0.5 * p0_DC.xy / p0_DC.w + 0.5);
-  float2 p1_screen = resolution * (0.5 * p1_DC.xy / p1_DC.w + 0.5);
+  float2 p0_screen = resolution * (0.5 * p0_DC.xy / safeProjectedW(p0_DC.w) + 0.5);
+  float2 p1_screen = resolution * (0.5 * p1_DC.xy / safeProjectedW(p1_DC.w) + 0.5);
 
   float2 delta = p1_screen - p0_screen;
   float segLen = length(delta);
@@ -1557,8 +1570,8 @@ vertex LineVertexOut vertex_round_cap_line_main(
   float4 p1_DC = scene.projectionMatrix * scene.viewMatrix * scene.modelMatrix * float4(p1_MC, 1.0);
 
   float2 resolution = scene.viewport.zw;
-  float2 p0_screen = resolution * (0.5 * p0_DC.xy / p0_DC.w + 0.5);
-  float2 p1_screen = resolution * (0.5 * p1_DC.xy / p1_DC.w + 0.5);
+  float2 p0_screen = resolution * (0.5 * p0_DC.xy / safeProjectedW(p0_DC.w) + 0.5);
+  float2 p1_screen = resolution * (0.5 * p1_DC.xy / safeProjectedW(p1_DC.w) + 0.5);
 
   float2 delta = p1_screen - p0_screen;
   float segLen = length(delta);
@@ -1625,8 +1638,8 @@ vertex LineVertexOut vertex_miter_join_line_main(
   float4 p1_DC = mvp * float4(positions[p1_idx], 1.0);
 
   float2 resolution = scene.viewport.zw;
-  float2 p0_screen = resolution * (0.5 * p0_DC.xy / p0_DC.w + 0.5);
-  float2 p1_screen = resolution * (0.5 * p1_DC.xy / p1_DC.w + 0.5);
+  float2 p0_screen = resolution * (0.5 * p0_DC.xy / safeProjectedW(p0_DC.w) + 0.5);
+  float2 p1_screen = resolution * (0.5 * p1_DC.xy / safeProjectedW(p1_DC.w) + 0.5);
 
   float2 delta = p1_screen - p0_screen;
   float segLen = length(delta);
@@ -1641,7 +1654,7 @@ vertex LineVertexOut vertex_miter_join_line_main(
 
   if (p_coord.x == -1.0 && instance_id > 0 && cellIds[instance_id - 1] == cellIds[instance_id]) {
     float4 prev_p0_DC = mvp * float4(positions[lineIndices[(instance_id - 1) * 2]], 1.0);
-    float2 prev_p0_screen = resolution * (0.5 * prev_p0_DC.xy / prev_p0_DC.w + 0.5);
+    float2 prev_p0_screen = resolution * (0.5 * prev_p0_DC.xy / safeProjectedW(prev_p0_DC.w) + 0.5);
     
     float2 prev_delta = p0_screen - prev_p0_screen;
     float prev_len = length(prev_delta);
@@ -1659,7 +1672,7 @@ vertex LineVertexOut vertex_miter_join_line_main(
 
   if (p_coord.x == 1.0 && instance_id < segmentCount - 1 && cellIds[instance_id + 1] == cellIds[instance_id]) {
     float4 next_p1_DC = mvp * float4(positions[lineIndices[(instance_id + 1) * 2 + 1]], 1.0);
-    float2 next_p1_screen = resolution * (0.5 * next_p1_DC.xy / next_p1_DC.w + 0.5);
+    float2 next_p1_screen = resolution * (0.5 * next_p1_DC.xy / safeProjectedW(next_p1_DC.w) + 0.5);
     
     float2 next_delta = next_p1_screen - p1_screen;
     float next_len = length(next_delta);
