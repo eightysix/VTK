@@ -10328,9 +10328,13 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
 
     // Prefer grid traversal for partitioned volumes. If resources are
     // unavailable, fall back to rendering the global volume as a single
-    // block (slower but avoids a hard failure).
+    // block (slower but avoids a hard failure). The grid path chains
+    // marchSegment per brick, which only composes correctly for composite
+    // blending (MIP/MinIP/Average/Additive would keep only the last brick), so
+    // non-composite modes stay on the single-block path.
     bool useGridTraversal = (usePartitions && this->VolumeTexture &&
-      this->GridTraversalResourcesValid);
+      this->GridTraversalResourcesValid &&
+      this->GetBlendMode() == vtkVolumeMapper::COMPOSITE_BLEND);
 
     if (useGridTraversal)
     {
@@ -10432,8 +10436,11 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
 
     // Prefer grid traversal for partitioned volumes. Falls back to single-block
     // fullscreen or proxy-geometry if grid traversal resources are unavailable.
+    // Composite only: marchSegment chaining does not accumulate the other blend
+    // modes across bricks.
     bool useGridTraversalDirect = (usePartitions && this->VolumeTexture &&
-      this->GridTraversalResourcesValid);
+      this->GridTraversalResourcesValid &&
+      this->GetBlendMode() == vtkVolumeMapper::COMPOSITE_BLEND);
 
     [encoder setFragmentBytes:&lightUniforms length:sizeof(lightUniforms) atIndex:4];
 

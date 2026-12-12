@@ -2508,7 +2508,10 @@ inline T computeGlyphVertex(
 {
   T out;
   float3 pos = positions[vertex_id];
-  float4 worldPos = scene.modelMatrix * glyphTransforms[instance_id] * float4(pos, 1.0);
+  // Glyph transforms take the prototype into model space; keep the model-space
+  // position for clip planes, matching the surface paths (no scene.modelMatrix).
+  float4 modelPos = glyphTransforms[instance_id] * float4(pos, 1.0);
+  float4 worldPos = scene.modelMatrix * modelPos;
   out.viewPos = (scene.viewMatrix * worldPos).xyz;
   out.position = scene.projectionMatrix * float4(out.viewPos, 1.0);
   out.viewNormal = scene.normalMatrix * glyphNormalTransforms[instance_id] * float3(normals[vertex_id]);
@@ -2516,7 +2519,7 @@ inline T computeGlyphVertex(
   out.cellId = glyphPickIds[instance_id] + 1u;
   out.propId = mapPropId(pickIds.propId);
   out.compositeIndex = pickIds.compositeIndex;
-  out.modelPos = pos;
+  out.modelPos = modelPos.xyz;
   return out;
 }
 
@@ -3641,10 +3644,27 @@ inline float sampleVolumeScalar(texture3d<float> volTex, float3 pos) {
   return volTex.sample(sNearest, pos, level(0)).r;
 }
 
+// Nearest single-scalar fetch with the same swizzle/RG8 handling as
+// sampleVolumeScalar. Used by the fc_gradNearest probe so transposed and
+// RG8-packed volumes decode consistently (RG8 uses the pair reconstructor,
+// which needs the linear XY taps to unpack the two slices).
+inline half sampleVolumeScalarNearest(texture3d<float> volTex, float3 pos) {
+  if (fc_volTransposed || fc_volTransposedY) {
+    pos = volumeFetchSwizzle(pos);
+  }
+  if (fc_volRg8) {
+    return half(sampleVolumeScalarRG8Pair(volTex, pos));
+  }
+  return half(volTex.sample(sNearest, pos, level(0)).r);
+}
+
 // Full-texel fetch honoring the pipeline's interpolation specialization. Used
 // by the independent multi-component path, which needs every channel (one per
 // component) at the same sample position.
 inline float4 sampleVolumeTexel(texture3d<float> volTex, float3 pos) {
+  if (fc_volTransposed || fc_volTransposedY) {
+    pos = volumeFetchSwizzle(pos);
+  }
   if (fc_linearInterpolation) {
     if (fc_marchVariant == 1) {
       // Manual 8-tap texel: co-compiles the independent fetches and reproduces
@@ -3877,12 +3897,13 @@ inline half4 computeGradientFast(texture3d<float> volTex, float3 pos,
                                  float3 gradStep, float4x4 volumeToTexture, half gradNormFactor) {
   if (fc_gradNearest) {
     // 6*1 texel via sNearest vs 6*8 via sVolume: -10% win, thr 5.21 vs 2.93
-    half sPX = half(volTex.sample(sNearest, volumeFetchSwizzle(pos + float3(gradStep.x, 0, 0)), level(0)).r);
-    half sNX = half(volTex.sample(sNearest, volumeFetchSwizzle(pos - float3(gradStep.x, 0, 0)), level(0)).r);
-    half sPY = half(volTex.sample(sNearest, volumeFetchSwizzle(pos + float3(0, gradStep.y, 0)), level(0)).r);
-    half sNY = half(volTex.sample(sNearest, volumeFetchSwizzle(pos - float3(0, gradStep.y, 0)), level(0)).r);
-    half sPZ = half(volTex.sample(sNearest, volumeFetchSwizzle(pos + float3(0, 0, gradStep.z)), level(0)).r);
-    half sNZ = half(volTex.sample(sNearest, volumeFetchSwizzle(pos - float3(0, 0, gradStep.z)), level(0)).r);
+    // sampleVolumeScalarNearest keeps the transpose swizzle and decodes RG8.
+    half sPX = sampleVolumeScalarNearest(volTex, pos + float3(gradStep.x, 0, 0));
+    half sNX = sampleVolumeScalarNearest(volTex, pos - float3(gradStep.x, 0, 0));
+    half sPY = sampleVolumeScalarNearest(volTex, pos + float3(0, gradStep.y, 0));
+    half sNY = sampleVolumeScalarNearest(volTex, pos - float3(0, gradStep.y, 0));
+    half sPZ = sampleVolumeScalarNearest(volTex, pos + float3(0, 0, gradStep.z));
+    half sNZ = sampleVolumeScalarNearest(volTex, pos - float3(0, 0, gradStep.z));
     half3 rawGrad = half3(sPX - sNX, sPY - sNY, sPZ - sNZ);
     float3 gradTex = float3(rawGrad) / max(gradStep, 1e-8);
     return normalizedGradient(gradTex, volumeToTexture, gradNormFactor);
@@ -4117,16 +4138,18 @@ inline half3 computeVolumeLighting(
         }
 
         // Diffuse
-        half nDotL = dot(normal, toLight);
+        half nDotLraw = dot(normal, toLight);
+        half nDotL = nDotLraw;
         if (nDotL < 0.0h && twoSided) {
             nDotL = -nDotL;
         }
         if (nDotL > 0.0h) {
             totalDiffuse += nDotL * lightDiffuse * attenuation;
 
-            // Phong reflection vector (matches OpenGL's ComputeLightingDeclaration
-            // and computePhongLightingVolumeFast)
-            half3 r = normalize(normal * (2.0h * nDotL) - toLight);
+            // Reflection uses the unflipped normal/nDotL; GL's
+            // ComputeLightingDeclaration and computePhongLightingVolumeFast both
+            // build r before the two-sided diffuse flip.
+            half3 r = normalize(normal * (2.0h * nDotLraw) - toLight);
             half vDotR = dot(-viewDir, r);
             if (vDotR < 0.0h && twoSided) {
                 vDotR = -vDotR;
@@ -5346,7 +5369,7 @@ inline half4 marchVolumeUnified(
 #define MV9_COMPOSITE(_j) \
   float3 posC##_j = evalPoint + evalStep * (float)_j; \
   float3 rPosC##_j = fc_rectilinear ? rectilinearSamplePosition(posC##_j, true, rectCoords, volumeUniforms) : posC##_j; \
-  bool skip##_j = false; \
+  bool skip##_j = (accumulatedOpacity > kExitAcc) || (currentT + p.stepSize * (float)_j >= p.tTerminateMax); \
   if (fc_cropping) { \
     if ((cropBitmask & (1u << computeCropRegion(cropMin, cropMax, rPosC##_j))) == 0u) skip##_j = true; \
   } \
@@ -5653,7 +5676,7 @@ inline half4 marchVolumeUnified(
 #define MV9_COMPOSITE_LOOP(mvk) \
   float3 posC = evalPoint + evalStep * (float)(mvk); \
   float3 rPosC = fc_rectilinear ? rectilinearSamplePosition(posC, true, rectCoords, volumeUniforms) : posC; \
-  bool skip = false; \
+  bool skip = (accumulatedOpacity > kExitAcc) || (currentT + p.stepSize * (float)(mvk) >= p.tTerminateMax); \
   if (fc_cropping) { \
     if ((cropBitmask & (1u << computeCropRegion(cropMin, cropMax, rPosC))) == 0u) skip = true; \
   } \
