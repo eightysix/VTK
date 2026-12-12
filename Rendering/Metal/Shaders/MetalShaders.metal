@@ -2571,7 +2571,12 @@ inline FragmentColorAndIds evaluateGlyphFragment(T in,
   {
     float3 fdx = dfdx(in.viewPos);
     float3 fdy = dfdy(in.viewPos);
-    N = normalize(cross(fdx, fdy));
+    float3 rawN = cross(fdx, fdy);
+    float nLen = length(rawN);
+    // Points/lines and degenerate glyphs produce a zero cross product; normalize
+    // would yield NaN and poison the lighting. Fall back to a view-space normal
+    // facing the camera (view space looks down -Z).
+    N = nLen > 1e-12 ? rawN / nLen : float3(0.0, 0.0, 1.0);
     if ((sceneFlags & kSceneFlagParallelProjection) != 0u)
     {
       if (N.z < 0.0) N = -N;
@@ -3841,8 +3846,9 @@ inline float3 cellToPointTextureCoord(float3 texCoord, float3 scale, float3 offs
 // curves, including the GL edge cases: samples below coord[0] or above
 // coord[n-1] map to 0 (the linear scan completes without a match, leaving
 // ijk = pCoords = 0), and a sample exactly on coord[n-1] maps to (n-1)/n (the
-// scan hits the s == xNext branch at the last index). Descending axes keep the
-// exact GL linear-scan swap semantics (pathological, not exercised by tests).
+// scan hits the s == xNext branch at the last index). Descending axes reverse
+// the search and map the found index to the same non-negative (lo + p)/n
+// texture coordinate (the stored texels are still in index order).
 inline float3 rectilinearSampleCoord(float3 dataPosWorld,
                                      constant packed_float3* rectCoords,
                                      constant VolumeMapperUniforms& u)
@@ -3869,12 +3875,16 @@ inline float3 rectilinearSampleCoord(float3 dataPosWorld,
       }
       if (s > xPrev) { continue; }        // above range -> 0
       if (lo == n - 1) {                  // at/below the bottom coordinate
-        if (s == xNext) { out[j] = -float(n - 1) / float(n); }
+        if (s == xNext) { out[j] = float(n - 1) / float(n); }
         continue;                         // below range -> 0
       }
       float denom = max(rectCoords[lo][j] - rectCoords[lo + 1][j], 1e-8);
       float pCoords = (rectCoords[lo][j] - s) / denom;
-      out[j] = -(float(lo) + pCoords) / float(n);
+      // The texture is uploaded in index order, so the descending axis needs the
+      // same non-negative (lo + p)/n coordinate as the ascending axis. Negating
+      // it (an attempt to mirror GL's sign(in_cellSpacing) remap) makes every
+      // sample clamp to texel 0 under address::clamp_to_edge.
+      out[j] = (float(lo) + pCoords) / float(n);
       continue;
     }
     // Ascending: largest index with coord[lo] <= s.
@@ -9529,7 +9539,8 @@ kernel void volume_convert_##SUFFIX(                                            
     uint3 gid [[thread_position_in_grid]])                                       \
 {                                                                                \
     if (any(gid >= uint3(u.dimX, u.dimY, u.dimZ))) return;                      \
-    uint srcIdx = (gid.z * u.dimY + gid.y) * u.dimX + gid.x;                    \
+    size_t srcIdx =                                                              \
+        (static_cast<size_t>(gid.z) * u.dimY + gid.y) * u.dimX + gid.x;          \
     DST_TYPE##4 val;                                                             \
     val.x = DST_TYPE(src[srcIdx * u.numComponents + 0]);                         \
     val.y = u.numComponents > 1 ? DST_TYPE(src[srcIdx * u.numComponents + 1])   \
@@ -9561,7 +9572,8 @@ kernel void volume_convert_ushort_to_uchar(
     uint3 gid [[thread_position_in_grid]])
 {
     if (any(gid >= uint3(u.dimX, u.dimY, u.dimZ))) return;
-    uint srcIdx = (gid.z * u.dimY + gid.y) * u.dimX + gid.x;
+    size_t srcIdx =
+        (static_cast<size_t>(gid.z) * u.dimY + gid.y) * u.dimX + gid.x;
     half4 val;
     val.x = half(min(src[srcIdx * u.numComponents + 0], (ushort)255)) / 255.0h;
     val.y = u.numComponents > 1 ? half(min(src[srcIdx * u.numComponents + 1], (ushort)255)) / 255.0h : 1.0h;
