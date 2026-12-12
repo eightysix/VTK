@@ -617,12 +617,14 @@ static void EnsureGlyphPipelines(
 
   if (!I->TriPipeline)
   {
-    I->TriPipeline = makePipeline(@"vertex_glyph_main", @"fragment_glyph_main",
+    // Triangles/line glyphs use a zero coincident offset, so the fragment depth
+    // equals the rasterizer depth; the no-depth variant keeps early-Z/HSR.
+    I->TriPipeline = makePipeline(@"vertex_glyph_main", @"fragment_glyph_main_nodepth",
                                   MTLPrimitiveTopologyClassTriangle);
   }
   if (!I->LinePipeline)
   {
-    I->LinePipeline = makePipeline(@"vertex_glyph_line_main", @"fragment_glyph_line_main",
+    I->LinePipeline = makePipeline(@"vertex_glyph_line_main", @"fragment_glyph_line_main_nodepth",
                                    MTLPrimitiveTopologyClassLine);
   }
   if (!I->PtPipeline)

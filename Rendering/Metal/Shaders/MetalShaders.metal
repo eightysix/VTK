@@ -612,9 +612,9 @@ vertex VertexOut vertex_main_indexed(uint vertex_id [[vertex_id]],
     // (corner 0/1/2 object positions), replicated for each of the 3 corners.
     // All 3 corners emit identical values, so interpolation is exact.
     float2 eW[3];
+    const float4x4 mvp = scene.projectionMatrix * scene.viewMatrix * scene.modelMatrix;
     for (int j = 0; j < 3; ++j) {
-      float4 clip = scene.projectionMatrix * scene.viewMatrix * scene.modelMatrix *
-                    float4(float3(triPos[vertex_id * 3 + j]), 1.0);
+      float4 clip = mvp * float4(float3(triPos[vertex_id * 3 + j]), 1.0);
       float2 ndc = clip.xy / clip.w;
       eW[j] = scene.viewport.zw * (0.5 * ndc + 0.5);   // y-up window coords
     }
@@ -1624,8 +1624,10 @@ vertex LineVertexOut vertex_miter_join_line_main(
   uint p0_idx = lineIndices[instance_id * 2];
   uint p1_idx = lineIndices[instance_id * 2 + 1];
 
-  float4 p0_DC = scene.projectionMatrix * scene.viewMatrix * scene.modelMatrix * float4(positions[p0_idx], 1.0);
-  float4 p1_DC = scene.projectionMatrix * scene.viewMatrix * scene.modelMatrix * float4(positions[p1_idx], 1.0);
+  const float4x4 mvp = scene.projectionMatrix * scene.viewMatrix * scene.modelMatrix;
+  const float4x4 mv = scene.viewMatrix * scene.modelMatrix;
+  float4 p0_DC = mvp * float4(positions[p0_idx], 1.0);
+  float4 p1_DC = mvp * float4(positions[p1_idx], 1.0);
 
   float2 resolution = scene.viewport.zw;
   float2 p0_screen = resolution * (0.5 * p0_DC.xy / p0_DC.w + 0.5);
@@ -1643,7 +1645,7 @@ vertex LineVertexOut vertex_miter_join_line_main(
   float2 offset = side * y_basis * halfW;
 
   if (p_coord.x == -1.0 && instance_id > 0 && cellIds[instance_id - 1] == cellIds[instance_id]) {
-    float4 prev_p0_DC = scene.projectionMatrix * scene.viewMatrix * scene.modelMatrix * float4(positions[lineIndices[(instance_id - 1) * 2]], 1.0);
+    float4 prev_p0_DC = mvp * float4(positions[lineIndices[(instance_id - 1) * 2]], 1.0);
     float2 prev_p0_screen = resolution * (0.5 * prev_p0_DC.xy / prev_p0_DC.w + 0.5);
     
     float2 prev_delta = p0_screen - prev_p0_screen;
@@ -1661,7 +1663,7 @@ vertex LineVertexOut vertex_miter_join_line_main(
   }
 
   if (p_coord.x == 1.0 && instance_id < segmentCount - 1 && cellIds[instance_id + 1] == cellIds[instance_id]) {
-    float4 next_p1_DC = scene.projectionMatrix * scene.viewMatrix * scene.modelMatrix * float4(positions[lineIndices[(instance_id + 1) * 2 + 1]], 1.0);
+    float4 next_p1_DC = mvp * float4(positions[lineIndices[(instance_id + 1) * 2 + 1]], 1.0);
     float2 next_p1_screen = resolution * (0.5 * next_p1_DC.xy / next_p1_DC.w + 0.5);
     
     float2 next_delta = next_p1_screen - p1_screen;
@@ -1683,9 +1685,9 @@ vertex LineVertexOut vertex_miter_join_line_main(
 
   LineVertexOut out;
   out.position = float4(p_DC.w * ((2.0 * p) / resolution - 1.0), p_DC.z, p_DC.w);
-  out.viewPos = (scene.viewMatrix * scene.modelMatrix * float4(mix(float3(positions[p0_idx]), float3(positions[p1_idx]), t), 1.0)).xyz;
-  float3 segView = (scene.viewMatrix * scene.modelMatrix * float4(float3(positions[p1_idx]), 1.0)).xyz
-                 - (scene.viewMatrix * scene.modelMatrix * float4(float3(positions[p0_idx]), 1.0)).xyz;
+  out.viewPos = (mv * float4(mix(float3(positions[p0_idx]), float3(positions[p1_idx]), t), 1.0)).xyz;
+  float3 segView = (mv * float4(float3(positions[p1_idx]), 1.0)).xyz
+                 - (mv * float4(float3(positions[p0_idx]), 1.0)).xyz;
   out.viewNormal = lateralDir(segView);
   out.vertexColor = mix(vertexColors[p0_idx], vertexColors[p1_idx], t);
   out.dist_to_centerline = side;
@@ -2524,9 +2526,9 @@ inline T computeGlyphVertex(
 }
 
 template <typename T>
-inline FragmentOutput shadeGlyphFragment(T in,
+inline FragmentColorAndIds evaluateGlyphFragment(T in,
     constant MaterialUniforms& material, constant LightUniforms& lights,
-    constant ClipPlaneUniforms& clipPlanes, uint sceneFlags, float depthBias,
+    constant ClipPlaneUniforms& clipPlanes, uint sceneFlags,
     bool frontFacing)
 {
   if (isClipped(in.modelPos, clipPlanes)) discard_fragment();
@@ -2589,11 +2591,43 @@ inline FragmentOutput shadeGlyphFragment(T in,
   float3 lit = flat
     ? m.diffuseColor.w * baseDiffuse
     : m.diffuseColor.w * totalDiffuse + totalSpecular;
-  FragmentOutput out;
-  out.color = float4(m.ambientColor.w * baseAmbient + lit,
+  FragmentColorAndIds v;
+  v.color = float4(m.ambientColor.w * baseAmbient + lit,
                    (backface && hasBackface) ? m.opacity : in.glyphColor.a * m.opacity);
-  out.ids = uint4(in.cellId, in.propId, in.compositeIndex, 0u);
+  v.ids = uint4(in.cellId, in.propId, in.compositeIndex, 0u);
+  v.emitIds = true;
+  return v;
+}
+
+template <typename T>
+inline FragmentOutput shadeGlyphFragment(T in,
+    constant MaterialUniforms& material, constant LightUniforms& lights,
+    constant ClipPlaneUniforms& clipPlanes, uint sceneFlags, float depthBias,
+    bool frontFacing)
+{
+  FragmentColorAndIds v = evaluateGlyphFragment(in, material, lights, clipPlanes,
+                                                sceneFlags, frontFacing);
+  FragmentOutput out;
+  out.color = v.color;
+  out.ids = v.ids;
   out.depth = in.position.z + depthBias;
+  return out;
+}
+
+// Triangle/line glyphs pass a zero coincident offset, so the fragment depth is
+// exactly the interpolated clip depth: skip [[depth(any)]] and let the
+// rasterizer write it, keeping early-Z/HSR for the whole draw.
+template <typename T>
+inline FragmentOutputNoDepth shadeGlyphFragmentNoDepth(T in,
+    constant MaterialUniforms& material, constant LightUniforms& lights,
+    constant ClipPlaneUniforms& clipPlanes, uint sceneFlags,
+    bool frontFacing)
+{
+  FragmentColorAndIds v = evaluateGlyphFragment(in, material, lights, clipPlanes,
+                                                sceneFlags, frontFacing);
+  FragmentOutputNoDepth out;
+  out.color = v.color;
+  out.ids = v.ids;
   return out;
 }
 
@@ -2619,6 +2653,17 @@ fragment FragmentOutput fragment_glyph_main(
   return shadeGlyphFragment(in, material, lights, clipPlanes, scene.flags, 0.0, frontFacing);
 }
 
+fragment FragmentOutputNoDepth fragment_glyph_main_nodepth(
+    GlyphVertexOut in [[stage_in]],
+    constant MaterialUniforms& material [[buffer(0)]],
+    constant LightUniforms& lights [[buffer(1)]],
+    constant SceneUniforms& scene [[buffer(2)]],
+    constant CoincidentOffsetUniforms& coinOffset [[buffer(3)]],
+    constant ClipPlaneUniforms& clipPlanes [[buffer(9)]],
+    bool frontFacing [[front_facing]]) {
+  return shadeGlyphFragmentNoDepth(in, material, lights, clipPlanes, scene.flags, frontFacing);
+}
+
 vertex GlyphVertexOut vertex_glyph_line_main(
     uint vertex_id [[vertex_id]], uint instance_id [[instance_id]],
     constant packed_float3* positions [[buffer(0)]], constant packed_float3* normals [[buffer(1)]],
@@ -2638,6 +2683,16 @@ fragment FragmentOutput fragment_glyph_line_main(
     constant CoincidentOffsetUniforms& coinOffset [[buffer(3)]],
     constant ClipPlaneUniforms& clipPlanes [[buffer(9)]]) {
   return shadeGlyphFragment(in, material, lights, clipPlanes, scene.flags, 0.0, true);
+}
+
+fragment FragmentOutputNoDepth fragment_glyph_line_main_nodepth(
+    GlyphVertexOut in [[stage_in]],
+    constant MaterialUniforms& material [[buffer(0)]],
+    constant LightUniforms& lights [[buffer(1)]],
+    constant SceneUniforms& scene [[buffer(2)]],
+    constant CoincidentOffsetUniforms& coinOffset [[buffer(3)]],
+    constant ClipPlaneUniforms& clipPlanes [[buffer(9)]]) {
+  return shadeGlyphFragmentNoDepth(in, material, lights, clipPlanes, scene.flags, true);
 }
 
 vertex GlyphPointVertexOut vertex_glyph_point_main(
@@ -4737,12 +4792,6 @@ inline half4 marchVolumeUnified(
   bool  curCellEmpty = false;
   int3  curBlock    = int3(-1);
   bool  curBlockEmpty = false;
-  // Three-state block summary (empty / mixed / all-solid): while the current
-  // block is all-solid, per-cell lattice work is suspended for solidRun more
-  // iterations (skips cannot occur in solid terrain, so one step is consumed
-  // per iteration); exhaustion forces a summary refetch at the boundary.
-  bool  curBlockSolid = false;
-  int   solidRun     = 0;
   float3 mmDimF     = b.minMaxInfo.yzw;
   // §27.1 auto-dense (all SD): fc_dense bypasses the per-batch R8 preamble
   // for dense volumes (§17 coarse 30% fixed overhead; §26.11 fine-dense
@@ -6033,7 +6082,7 @@ inline half4 marchVolumeUnified(
       // reciprocals — every legal block size is a power of two, so x*invBs is
       // bit-exact against x/bsI and truncation still matches division.
       const int bsI = max(int(volumeUniforms.mmBlockSizeCells), 1);
-      const int bpsI = 64 / bsI;
+      const int bpsI = max(64 / bsI, 1);
       const float invBs = 1.0f / float(bsI);
       const float invBps = 1.0f / float(bpsI);
       // §35.14 streaming consume state (fc_segHop): the per-ray skip segments
@@ -6211,8 +6260,12 @@ inline half4 marchVolumeUnified(
           const float3 mmSbDimF = float3(minMaxSuperTexture.get_width(),
                                          minMaxSuperTexture.get_height(),
                                          minMaxSuperTexture.get_depth());
+          // Supers stay fixed at 64-cell tiles, so only use them when the
+          // block size tiles 64 exactly (bpsI * bsI == 64); otherwise the
+          // block/cell levels handle the leap.
           const bool useMinMaxSuper = useMinMaxBlocks && fc_mmSuper &&
-                                       mmSbDimF.x > 1.0f && fc_fragBatch!=1;
+                                       mmSbDimF.x > 1.0f && fc_fragBatch!=1 &&
+                                       (bpsI * bsI == 64);
           int3 mv9Sb = int3(-1);
           bool mv9SbEmpty = false;
           int w = 0;
@@ -7025,8 +7078,6 @@ inline half4 marchVolumeUnified(
       texLocalPos = clamp(texLocalPos, float3(0.0), float3(1.0));
       evalPoint = cellToPointTextureCoord(texLocalPos, ctpScale, ctpOffset);
       prefetchValid = false;
-      // Position discontinuity: any cached solid-run countdown is invalid.
-      solidRun = 0;
     } else {
       seenInBounds = true;
     }
@@ -7056,7 +7107,6 @@ inline half4 marchVolumeUnified(
             float bsv = minMaxBlockTexture.sample(sNearest,
                 (float3(curBlock) + 0.5) / mmBlkDimF, level(0)).r;
             curBlockEmpty = bsv > 0.75;
-            curBlockSolid = bsv < 0.25;
           }
           // Block-empty ⇒ every covered fine cell is empty (reduce kernel
           // tiles by CELL indices; see newBlock above): skip the fine fetch.
@@ -8978,13 +9028,13 @@ kernel void volume_segment_build(
     texture2d<float> depthSynthTexture [[texture(5)]],
     texture3d<float> minMaxBlockTexture [[texture(6)]],
     constant VolumeMapperUniforms& volumeUniforms [[buffer(5)]],
-    constant uint& buildFlags [[buffer(6)]],  // bit0: synth input, bit1: blocks
+    constant uint& buildFlags [[buffer(6)]],  // bit0: synth input, bit1: blocks, bit2: debug mirror
     device uint* dbgOut [[buffer(7)]],        // MM_SEG_DEBUG mirror
     uint2 gid [[thread_position_in_grid]])
 {
   if ((int)gid.x >= (int)segMeta.x || (int)gid.y >= (int)segMeta.y) return;
   const uint fpid = gid.x + gid.y * segMeta.x;
-  const bool dbgMirror = (buildFlags & 2u) != 0u;
+  const bool dbgMirror = (buildFlags & 4u) != 0u;
   // §38.17 MM_SEG_DEBUG mirror scratch (written inside the active walk,
   // emitted after the pool claim).
   uint dbgGuard = 0u, dbgEpZ = 0u, dbgEsz = 0u, dbgSs = 0u;
@@ -9025,6 +9075,8 @@ kernel void volume_segment_build(
   // spills to device memory per append and dominates the kernel cost.
   uint4 segR0 = 0, segR1 = 0, segR2 = 0, segR3 = 0;
   uint cnt = 0;
+  // Gap registers hold at most 16 entries regardless of segMeta.w.
+  const uint maxGaps = min(segMeta.w, 16u);
   if (active)
   {
     const float3 ep = A.xyz;   // evalPoint at step 0 ([0,1] cube space)
@@ -9078,7 +9130,7 @@ kernel void volume_segment_build(
             float exactSkip = min(min(tToFace.x, tToFace.y), tToFace.z) + 1e-4;
             int leapSteps = (int)ceil(exactSkip / ss);
             if (leapSteps < 1) leapSteps = 1;
-            if (cnt < segMeta.w)
+            if (cnt < maxGaps)
             {
               const uint pr = ((uint)w << 16u) |
                               (uint)min(w + leapSteps, steps);
@@ -9129,7 +9181,7 @@ kernel void volume_segment_build(
           if (cellSteps < 1) cellSteps = 1;
           w += cellSteps;
         }
-        if (cnt >= segMeta.w) break;   // remainder composites without skips
+        if (cnt >= maxGaps) break;   // remainder composites without skips
         {
           // §38.17 fix: ONE gap per u32 word (start<<16|end), direct
           // assignment — the previous OR-accumulation shifted 32-bit gap
@@ -9373,7 +9425,9 @@ kernel void volume_reduce_minmax_blocks(
     }
   }
 
-  blocks.write(allEmpty ? 1.0 : (allSolid ? 0.5 : 0.0), gid);
+  // State codes consumed by every reader: 1.0 empty, 0.5 mixed, 0.0 solid
+  // (readers test > 0.75 for empty and < 0.25 for solid).
+  blocks.write(allEmpty ? 1.0 : (allSolid ? 0.0 : 0.5), gid);
   if (allEmpty) {
     atomic_fetch_add_explicit(emptyCount, 1u, memory_order_relaxed);
   }
@@ -9419,7 +9473,8 @@ kernel void volume_reduce_minmax_mipblocks(
     }
   }
 
-  pyr.write(allEmpty ? 1.0 : (allSolid ? 0.5 : 0.0), gid, dstLod);
+  // State codes consumed by every reader: 1.0 empty, 0.5 mixed, 0.0 solid.
+  pyr.write(allEmpty ? 1.0 : (allSolid ? 0.0 : 0.5), gid, dstLod);
   if (allEmpty) {
     atomic_fetch_add_explicit(emptyCount, 1u, memory_order_relaxed);
   }
