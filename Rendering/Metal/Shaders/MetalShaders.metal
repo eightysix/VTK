@@ -975,17 +975,20 @@ fragment OITAccumulateOutput fragment_main_line_oit(VertexOut in [[stage_in]],
   if (!isFrontFacing)
   {
     N = -N;
-    m.ambientColor = material.backfaceAmbientColor;
-    m.diffuseColor = material.backfaceDiffuseColor;
-    m.specularColor = material.backfaceSpecularColor;
-    m.color = material.backfaceColor;
-    m.opacity = material.backfaceOpacity;
-    m.specularPower = material.backfaceSpecularPower;
+    if (kHasBackface)
+    {
+      m.ambientColor = material.backfaceAmbientColor;
+      m.diffuseColor = material.backfaceDiffuseColor;
+      m.specularColor = material.backfaceSpecularColor;
+      m.color = material.backfaceColor;
+      m.opacity = material.backfaceOpacity;
+      m.specularPower = material.backfaceSpecularPower;
+    }
   }
 
   const bool scalarLUTActive = kHasScalarLUT && (scene.flags & kSceneFlagHasScalarLUT) != 0u;
   ResolvedMaterial r = resolveMaterial(m, resolveCellColor(in, prim_id, scene, cellColorTex, lutTexture, lutSampler), in.uv, actorTexture, actorSampler,
-    (scene.flags & (kSceneFlagHasSurfaceColors | kSceneFlagHasScalarLUT)) != 0u,
+    (scene.flags & (kSceneFlagHasSurfaceColors | kSceneFlagHasScalarLUT | kSceneFlagHasCellTexture)) != 0u,
     (scene.flags & kSceneFlagHasActorTexture) != 0u,
     isFrontFacing, material.showTexturesOnBackface);
   if (scalarLUTActive)
@@ -1041,17 +1044,20 @@ fragment OITAccumulateOutput fragment_main_oit(VertexOut in [[stage_in]],
   if (!frontFacing)
   {
     N = -N;
-    m.ambientColor = material.backfaceAmbientColor;
-    m.diffuseColor = material.backfaceDiffuseColor;
-    m.specularColor = material.backfaceSpecularColor;
-    m.color = material.backfaceColor;
-    m.opacity = material.backfaceOpacity;
-    m.specularPower = material.backfaceSpecularPower;
+    if (kHasBackface)
+    {
+      m.ambientColor = material.backfaceAmbientColor;
+      m.diffuseColor = material.backfaceDiffuseColor;
+      m.specularColor = material.backfaceSpecularColor;
+      m.color = material.backfaceColor;
+      m.opacity = material.backfaceOpacity;
+      m.specularPower = material.backfaceSpecularPower;
+    }
   }
 
   const bool scalarLUTActive = kHasScalarLUT && (scene.flags & kSceneFlagHasScalarLUT) != 0u;
   ResolvedMaterial r = resolveMaterial(m, resolveCellColor(in, prim_id, scene, cellColorTex, lutTexture, lutSampler), in.uv, actorTexture, actorSampler,
-    (scene.flags & (kSceneFlagHasSurfaceColors | kSceneFlagHasScalarLUT)) != 0u,
+    (scene.flags & (kSceneFlagHasSurfaceColors | kSceneFlagHasScalarLUT | kSceneFlagHasCellTexture)) != 0u,
     (scene.flags & kSceneFlagHasActorTexture) != 0u,
     frontFacing, material.showTexturesOnBackface);
   if (scalarLUTActive)
@@ -1297,8 +1303,7 @@ fragment FragmentOutput fragment_point_shaped_main(
 
   float3 N;
   if (drawSpheres && d <= 1.0) {
-    N = normalize(float3(in.p_coord, 1.0));
-    N.z = sqrt(1.0 - d * d);
+    N = float3(in.p_coord, sqrt(1.0 - d * d));
 
     float pointSize = clamp(scene.pointSize, 1.0, 100000.0);
     float r = pointSize / (scene.viewport.z * scene.projectionMatrix[0][0]);
@@ -1527,8 +1532,8 @@ vertex LineVertexOut vertex_round_cap_line_main(
 
   if (vertex_id < 6) {
     const float3 body_verts[6] = {
-      float3(-0.5, 0.0, 0.0), float3(-0.5, 0.0, 1.0), float3( 0.5, 0.0, 0.0),
-      float3( 0.5, 0.0, 1.0), float3(-0.5, 1.0, 0.0), float3(-0.5, 1.0, 1.0)
+      float3(0.0, -0.5, 0.0), float3(0.0, -0.5, 1.0), float3(0.0, 0.5, 1.0),
+      float3(0.0, -0.5, 0.0), float3(0.0, 0.5, 1.0), float3(0.0, 0.5, 0.0)
     };
     p_coord = body_verts[vertex_id];
   } else if (vertex_id < 21) {
@@ -1542,9 +1547,9 @@ vertex LineVertexOut vertex_round_cap_line_main(
     int local = vertex_id - 21;
     float theta0 = 1.5 * PI + (float(local / 3) * PI) / float(CAP_SEGMENTS);
     float theta1 = 1.5 * PI + (float(local / 3 + 1) * PI) / float(CAP_SEGMENTS);
-    p_coord = (local % 3 == 0) ? float3(0.0, 1.0, 1.0) : 
-              ((local % 3 == 1) ? float3(0.5 * cos(theta0), 0.5 * sin(theta0) + 1.0, 1.0) :
-                                  float3(0.5 * cos(theta1), 0.5 * sin(theta1) + 1.0, 1.0));
+    p_coord = (local % 3 == 0) ? float3(0.0, 0.0, 1.0) :
+              ((local % 3 == 1) ? float3(0.5 * cos(theta0), 0.5 * sin(theta0), 1.0) :
+                                  float3(0.5 * cos(theta1), 0.5 * sin(theta1), 1.0));
   }
 
   uint p0_idx = lineIndices[instance_id * 2];
@@ -1579,7 +1584,7 @@ vertex LineVertexOut vertex_round_cap_line_main(
                  - (scene.viewMatrix * scene.modelMatrix * float4(p0_MC, 1.0)).xyz;
   out.viewNormal = lateralDir(segView);
   out.vertexColor = mix(vertexColors[p0_idx], vertexColors[p1_idx], p_coord.z);
-  out.dist_to_centerline = 2.0 * p_coord.y - 1.0;
+  out.dist_to_centerline = 2.0 * p_coord.y;
   out.lineHalfW = 0.5 * w;
   out.modelPos = mix(p0_MC, p1_MC, p_coord.z);
   out.cellId = cellIds[instance_id];
@@ -1651,9 +1656,7 @@ vertex LineVertexOut vertex_miter_join_line_main(
     if (abs(denom) > 1e-3) {
       float miterOffset = halfW / denom;
       miterOffset = clamp(miterOffset, -4.0 * halfW, 4.0 * halfW);
-      if (sign(dot(p_coord.y * y_basis, miter)) == sign(dot(float2(0.0, 1.0), miter))) {
-        offset = miter * miterOffset;
-      }
+      offset = side * miter * miterOffset;
     }
   }
 
@@ -1671,9 +1674,7 @@ vertex LineVertexOut vertex_miter_join_line_main(
     if (abs(denom) > 1e-3) {
       float miterOffset = halfW / denom;
       miterOffset = clamp(miterOffset, -4.0 * halfW, 4.0 * halfW);
-      if (sign(dot(p_coord.y * y_basis, miter)) == sign(dot(float2(0.0, 1.0), miter))) {
-        offset = miter * miterOffset;
-      }
+      offset = side * miter * miterOffset;
     }
   }
 
@@ -2377,16 +2378,19 @@ fragment PeelPassOutput fragment_peel(
   if (!frontFacing)
   {
     N = -N;
-    m.ambientColor = material.backfaceAmbientColor;
-    m.diffuseColor = material.backfaceDiffuseColor;
-    m.specularColor = material.backfaceSpecularColor;
-    m.color = material.backfaceColor;
-    m.opacity = material.backfaceOpacity;
-    m.specularPower = material.backfaceSpecularPower;
+    if (kHasBackface)
+    {
+      m.ambientColor = material.backfaceAmbientColor;
+      m.diffuseColor = material.backfaceDiffuseColor;
+      m.specularColor = material.backfaceSpecularColor;
+      m.color = material.backfaceColor;
+      m.opacity = material.backfaceOpacity;
+      m.specularPower = material.backfaceSpecularPower;
+    }
   }
   const bool scalarLUTActive = kHasScalarLUT && (scene.flags & kSceneFlagHasScalarLUT) != 0u;
   ResolvedMaterial r = resolveMaterial(m, resolveCellColor(in, prim_id, scene, cellColorTex, lutTexture, lutSampler), in.uv, actorTexture, actorSampler,
-    (scene.flags & (kSceneFlagHasSurfaceColors | kSceneFlagHasScalarLUT)) != 0u,
+    (scene.flags & (kSceneFlagHasSurfaceColors | kSceneFlagHasScalarLUT | kSceneFlagHasCellTexture)) != 0u,
     (scene.flags & kSceneFlagHasActorTexture) != 0u,
     frontFacing, material.showTexturesOnBackface);
   if (scalarLUTActive)
@@ -3609,7 +3613,7 @@ inline float sampleVolumeScalarRG8Pair(texture3d<float> volTex, float3 pos) {
 }
 
 inline float sampleVolumeScalar(texture3d<float> volTex, float3 pos) {
-  if (fc_volTransposed) {
+  if (fc_volTransposed || fc_volTransposedY) {
     // TRANSPOSE upload: the slice axis lives out of texture depth; original-
     // orientation (x,y,z) maps to texture (z,y,x) for X-depth or (x,z,y) for
     // Y-depth. The mv1 8-tap helper below is self-consistent in whatever
@@ -3758,27 +3762,24 @@ inline float3 rectilinearSampleCoord(float3 dataPosWorld,
     float xPrev = rectCoords[0][j];
     float xNext = rectCoords[n - 1][j];
     if (xNext < xPrev) {
-      // Descending curve: exact OpenGL linear-scan parity (swap + sign flip).
-      float tmp = xNext;
-      xNext = xPrev;
-      xPrev = tmp;
-      int ijk = 0;
-      float pCoords = 0.0;
-      for (int i = 0; i < n; ++i) {
-        xNext = rectCoords[i][j];
-        if (s >= xPrev && s < xNext) {
-          ijk = i - 1;
-          pCoords = (s - xPrev) / max(xNext - xPrev, 1e-8);
-          break;
-        }
-        if (s == xNext) {
-          ijk = i - 1;
-          pCoords = 1.0;
-          break;
-        }
-        xPrev = xNext;
+      // Descending curve: reverse binary search directly on the descending
+      // coordinate array. The sign flip below matches the OpenGL
+      // sign(in_cellSpacing) remap for descending grids.
+      int lo = 0;
+      int hi = n - 1;
+      while (lo < hi) {
+        int mid = (lo + hi + 1) >> 1;
+        if (rectCoords[mid][j] >= s) { lo = mid; }
+        else { hi = mid - 1; }
       }
-      out[j] = -(float(ijk) + pCoords) / float(n);
+      if (s > xPrev) { continue; }        // above range -> 0
+      if (lo == n - 1) {                  // at/below the bottom coordinate
+        if (s == xNext) { out[j] = -float(n - 1) / float(n); }
+        continue;                         // below range -> 0
+      }
+      float denom = max(rectCoords[lo][j] - rectCoords[lo + 1][j], 1e-8);
+      float pCoords = (rectCoords[lo][j] - s) / denom;
+      out[j] = -(float(lo) + pCoords) / float(n);
       continue;
     }
     // Ascending: largest index with coord[lo] <= s.
@@ -4087,17 +4088,18 @@ inline half3 computeVolumeLighting(
         } else {
             // Positional light: compute the direction the light travels
             // (light -> fragment, matching OpenGL's
-            // normalize(fragWorldPos - lightPosition)).
-            half3 lightPos = half3(L.position.xyz);
-            half3 delta = half3(fragPosVolume) - lightPos;
-            half dist = length(delta);
-            toLight = dist > 0.0001h ? delta / dist : half3(0.0h, 0.0h, 1.0h);
+            // normalize(fragWorldPos - lightPosition)). Do the subtraction
+            // and distance/attenuation math in float: half-precision world
+            // coordinates lose precision and dist*dist overflows beyond ~255.
+            float3 delta = fragPosVolume - float3(L.position.xyz);
+            float dist = length(delta);
+            toLight = dist > 0.0001f ? half3(delta / dist) : half3(0.0h, 0.0h, 1.0h);
 
             // Attenuation: 1 / (constant + linear*d + quadratic*d^2)
-            half attenDenom = half(L.attenuation.x)
-                            + half(L.attenuation.y) * dist
-                            + half(L.attenuation.z) * dist * dist;
-            attenuation = attenDenom > 0.0h ? 1.0h / attenDenom : 0.0h;
+            float attenDenom = float(L.attenuation.x)
+                             + float(L.attenuation.y) * dist
+                             + float(L.attenuation.z) * dist * dist;
+            attenuation = half(attenDenom > 0.0f ? 1.0f / attenDenom : 0.0f);
 
             // Spot light cone check: the cone axis is L.direction (the light's
             // travel direction); a fragment is inside the cone when the
@@ -5579,6 +5581,7 @@ inline half4 marchVolumeUnified(
               float label##_j = floor(maskVal##_j + 0.5); \
               if (label##_j > 0.0) { \
                 label##_j = clamp(label##_j, 1.0, numLabels - 1.0); \
+                maskLabel##_j = half(label##_j); \
                 float labelY##_j = (label##_j + 0.5) / numLabels; \
                 c##_j = half4(labelMapTransferTexture.sample(sNearest, float2(float(scalarNorm##_j), labelY##_j), level(0))); \
               } else { \
@@ -5603,7 +5606,7 @@ inline half4 marchVolumeUnified(
         } else { \
           c##_j = sampleTransferFunction(transferFunctionTexture, float2(float(scalarNorm##_j), 0.5)); \
         } \
-        if (!skip##_j) { col##_j = c##_j.rgb; opa##_j = c##_j.a; maskLabel##_j = 0.0h; } \
+        if (!skip##_j) { col##_j = c##_j.rgb; opa##_j = c##_j.a; } \
       } \
       if (!skip##_j && fc_gradientOpacity) { \
         if (opa##_j > 0.0h && maskLabel##_j == 0.0h) { \
@@ -5885,6 +5888,7 @@ inline half4 marchVolumeUnified(
               float label = floor(maskVal + 0.5); \
               if (label > 0.0) { \
                 label = clamp(label, 1.0, numLabels - 1.0); \
+                maskLabel = half(label); \
                 float labelY = (label + 0.5) / numLabels; \
                 c = half4(labelMapTransferTexture.sample(sNearest, float2(float(scalarNorm), labelY), level(0))); \
               } else { \
@@ -5909,7 +5913,7 @@ inline half4 marchVolumeUnified(
         } else { \
           c = sampleTransferFunction(transferFunctionTexture, float2(float(scalarNorm), 0.5)); \
         } \
-        if (!skip) { col = c.rgb; opa = c.a; maskLabel = 0.0h; } \
+        if (!skip) { col = c.rgb; opa = c.a; } \
       } \
       if (!skip && fc_gradientOpacity) { \
         if (opa > 0.0h && maskLabel == 0.0h) { \
@@ -6033,7 +6037,7 @@ inline half4 marchVolumeUnified(
             const uint pr = segPool[segRecOff + 1u];
             gS = (int)(pr >> 16u);
             gE = (int)(pr & 0xFFFFu);
-            segIdx = 1;
+            segIdx = 0;
           }
         }
       }
@@ -8319,7 +8323,7 @@ fragment VolumeFragmentOutRTT fragment_volume_rtt_main(
   float3 firstOpaquePos = float3(-1.0);
   bool searching = true;
   if (volumeUniforms.clampDepthToBackface > 0.5) {
-    firstOpaquePos = s.entryPoint;
+    firstOpaquePos = s.exitPoint;
   }
 
   half4 _marchResult = marchVolumeUnified(p, half3(0.0), 0.0h, half4(0.0h),
@@ -8340,9 +8344,9 @@ fragment VolumeFragmentOutRTT fragment_volume_rtt_main(
   // backend's in_volumeMatrix[0] * in_textureDatasetMatrix[0] chain). The Metal
   // projection maps clip Z to [0,1] (nearz=0, farz=1), which is already the
   // [0,1] depth range expected by GetDepthImage consumers.
-  float3 firstOpaqueWorld = volumeUniforms.volumeBoundsMin.xyz +
+  float3 firstOpaqueModel = volumeUniforms.volumeBoundsMin.xyz +
       firstOpaquePos * (volumeUniforms.volumeBoundsMax.xyz - volumeUniforms.volumeBoundsMin.xyz);
-  float4 clipPos = volumeUniforms.viewProjection * float4(firstOpaqueWorld, 1.0);
+  float4 clipPos = volumeUniforms.viewProjection * volumeUniforms.volumeToWorld * float4(firstOpaqueModel, 1.0);
   float ndcZ = clamp(clipPos.z / clipPos.w, 0.0, 1.0);
   if (searching) {
     if (volumeUniforms.clampDepthToBackface > 0.5) {
@@ -8755,7 +8759,7 @@ fragment VolumeAtlasOut fragment_volume_ray_atlas(
   float jScale = volumeUniforms._padCropFlags[1];
   jScale = (jScale >= 0.0f && jScale <= 1.0f) ? jScale : 1.0f;
   float jitter = mix(1.0f, jSel, jScale) * stepSize;
-  float tStart = dot(s.entryPoint - cameraPos, rayDir);
+  float tStart = dot(s.entryPoint - rayOrigin, rayDir);
   if (volumeUniforms.useCameraInsideNearClip > 0.5 &&
       volumeUniforms.useParallelProjection < 0.5)
   {
@@ -8765,7 +8769,7 @@ fragment VolumeAtlasOut fragment_volume_ray_atlas(
       tStart = tStartAnchor;
     }
   }
-  MarchParams p = {cameraPos, rayDir, tStart, s.totalBoxT, stepSize, jitter, s.tTerminateMax,
+  MarchParams p = {rayOrigin, rayDir, tStart, s.totalBoxT, stepSize, jitter, s.tTerminateMax,
       blockMinGlobal, blockMaxGlobal, texMinGlobal, texMaxGlobal, true};
 
   // ---- marchVolumeUnified setup head (verbatim) ----
@@ -8893,7 +8897,7 @@ inline bool synthesizeAtlasRay(
   float jScale = volumeUniforms._padCropFlags[1];
   jScale = (jScale >= 0.0f && jScale <= 1.0f) ? jScale : 1.0f;
   float jitter = mix(1.0f, jSel, jScale) * stepSize;
-  float tStart = dot(s.entryPoint - cameraPos, rayDir);
+  float tStart = dot(s.entryPoint - rayOrigin, rayDir);
 
   // ---- marchVolumeUnified setup head (verbatim) ----
   float3 boundsSize = max(volumeUniforms.volumeBoundsMax.xyz
@@ -9037,8 +9041,8 @@ kernel void volume_segment_build(
           {
             // All-empty block: leap to its far face along the ray (preamble
             // state==1 math), recording the skipped span.
-            const float3 loN = float3(curBlk) * invBs;
-            const float3 hiN = min(float3(curBlk + 1) * invBs, float3(1.0));
+            const float3 loN = float3(curBlk * bsI) / mmDimF;
+            const float3 hiN = min(float3((curBlk + 1) * bsI), mmDimF) / mmDimF;
             float3 rem;
             rem.x = rd.x > 0.0 ? (hiN.x - mp.x) : (mp.x - loN.x);
             rem.y = rd.y > 0.0 ? (hiN.y - mp.y) : (mp.y - loN.y);
