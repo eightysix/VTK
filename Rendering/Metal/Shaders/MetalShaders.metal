@@ -6136,81 +6136,15 @@ inline half4 marchVolumeUnified(
             rectEvalPoint = rectilinearSamplePosition(evalPoint, true, rectCoords, volumeUniforms); \
           } \
           float rawScalar = needsFetch ? sampleVolumeScalar(volumeTexture, rectEvalPoint) : prefetchScalar; \
-          half scalarNorm = saturate(half(rawScalar) * scalarScale + scalarBias); \
-          half4 colorOpacity; \
-          half maskLabel = 0.0h; \
-          half4 sharedGrad = half4(0.0h); \
-          bool sharedGradReady = false; \
-          half4 cachedDensityGrad = half4(0.0h); \
-          bool densityGradReady = false; \
-          colorOpacity = sampleTransferFunction(transferFunctionTexture, float2(float(scalarNorm), 0.5)); \
-          half sampleOpacity = colorOpacity.a; \
-          if (fc_renderToTexture && haveOpaquePos != nullptr && *haveOpaquePos && sampleOpacity > 0.0h) { \
-            *firstOpaquePos = currentPoint; \
-            *haveOpaquePos = false; \
-          } \
-          half3 sampleColor = colorOpacity.rgb; \
-          half weight = 1.0h - accumulatedOpacity; \
-          if (doGradOp && maskLabel == 0.0h) { \
-            if (!sharedGradReady) { \
-              if (fc_normalTexture) { \
-                half4 nrmSample = half4(normalTexture.sample(sVolume, evalPoint, level(0))); \
-                sharedGrad = half4(normalize(nrmSample.xyz * 2.0h - 1.0h), nrmSample.w); \
-              } else if (fc_computeNormalFromOpacity) { \
-                sharedGrad = computeScalarAndDensityGradient(volumeTexture, \
-                    transferFunctionTexture, transferFunctionTexture1, \
-                    transferFunctionTexture2, transferFunctionTexture3, \
-                    evalPoint, b.gradientStep.xyz, volumeUniforms.volumeToTexture, \
-                    gradNormFactor, scalarScale, scalarBias, cachedDensityGrad); \
-                densityGradReady = true; \
-              } else { \
-                sharedGrad = computeGradientFast(volumeTexture, evalPoint, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor); \
-              } \
-              sharedGradReady = true; \
-            } \
-            sampleOpacity *= sampleGradientOpacity(gradientOpacityTexture, float(sharedGrad.w)); \
-          } \
-          if (doShading && maskLabel == 0.0h && sampleOpacity > 0.0h) { \
-            half3 normal; \
-            if (fc_computeNormalFromOpacity) { \
-              if (densityGradReady) { \
-                normal = cachedDensityGrad.xyz; \
-              } else { \
-                normal = computeDensityGradientFast(volumeTexture, \
-                    transferFunctionTexture, transferFunctionTexture1, \
-                    transferFunctionTexture2, transferFunctionTexture3, \
-                    evalPoint, b.gradientStep.xyz, volumeUniforms.volumeToTexture, \
-                    gradNormFactor, 0, scalarScale, scalarBias).xyz; \
-              } \
-            } else { \
-              if (!sharedGradReady) { \
-                if (fc_normalTexture) { \
-                  half4 nrmSample = half4(normalTexture.sample(sVolume, evalPoint, level(0))); \
-                  sharedGrad = half4(normalize(nrmSample.xyz * 2.0h - 1.0h), nrmSample.w); \
-                } else { \
-                  sharedGrad = computeGradientFast(volumeTexture, evalPoint, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor); \
-                } \
-                sharedGradReady = true; \
-              } \
-              normal = sharedGrad.xyz; \
-            } \
-            if (lightUniforms != nullptr && !fc_defaultLighting) { \
-              sampleColor = computeVolumeLighting(sampleColor, normal, -viewDirHalf, \
-                  ambientMat, diffuseMat, specularMat, shininessMat, \
-                  *lightUniforms, \
-                  volumeUniforms.volumeBoundsMin.xyz + currentPoint * boundsSize); \
-            } else { \
-              bool twoSided = (lightUniforms != nullptr && lightUniforms->twoSidedLighting != 0); \
-              sampleColor = computePhongLightingVolumeFast(sampleColor, normal, -viewDirHalf, -viewDirHalf, \
-                  ambientMat, diffuseMat, specularMat, shininessMat, twoSided); \
-            } \
-          } else if (doShading && sampleOpacity > 0.0h) { \
-            sampleColor = ambientMat * sampleColor; \
-          } \
           const bool suppressAccum = \
             ((fc_marchVariant >= 3 && marchOpaque) || (fc_marchVariant >= 4 && marchDone)); \
-          accumulatedColor += suppressAccum ? 0.0h : weight * (sampleColor * sampleOpacity); \
-          accumulatedOpacity += suppressAccum ? 0.0h : weight * sampleOpacity; \
+          SampleResult sample = resolveSample(sampleFrame, volumeUniforms, b, \
+              lightUniforms, evalPoint, rectEvalPoint, false, true, \
+              half(rawScalar), currentPoint, stepVec, 0u, accumulatedOpacity, \
+              kExitAcc, firstOpaquePos, haveOpaquePos); \
+          compositeSample(sample, volumeUniforms, accumulatedColor, \
+              accumulatedOpacity, mipMaxScalar, minipMinScalar, avgBlendSum, \
+              avgBlendCount, additiveSum, firstBlendSample, suppressAccum); \
           currentPoint += stepVec; \
           currentT += p.stepSize; \
           texLocalPos += texStep; \
