@@ -291,6 +291,13 @@ static constexpr NSUInteger VolumeUniformBufferSize =
 static_assert(VolumeUniformBufferSize == 1760, "rounded uniform size");
 
 static_assert(offsetof(VolumeMapperUniforms, UseCropping) == 640, "");
+static_assert(offsetof(VolumeMapperUniforms, DebugIter) == 516, "");
+static_assert(offsetof(VolumeMapperUniforms, JitterScale) == 520, "");
+static_assert(offsetof(VolumeMapperUniforms, DisablePrefetch) == 524, "");
+static_assert(offsetof(VolumeMapperUniforms, ProbeZ) == 528, "");
+static_assert(offsetof(VolumeMapperUniforms, MinMaxProbe) == 532, "");
+static_assert(offsetof(VolumeMapperUniforms, JitterQuantLevels) == 536, "");
+static_assert(offsetof(VolumeMapperUniforms, _padCropFlags) == 540, "");
 static_assert(offsetof(VolumeMapperUniforms, UseClipping) == 644, "");
 static_assert(offsetof(VolumeMapperUniforms, NumClippingPlanes) == 648, "");
 static_assert(offsetof(VolumeMapperUniforms, ClippingPlane0Origin) == 672, "");

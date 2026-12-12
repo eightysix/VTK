@@ -379,8 +379,31 @@ Every bullet from the reviewed analysis, mapped to its verification section:
 | 4.5 Uninitialized `out.ids` | §4.5 |
 | 4.6 Dead code, unused bindings, duplicate `else if`, dedup raymarch loops | §4.6 |
 
-## Not Applied
+## Implementation Status
 
-No shader changes were made as part of this verification. Items marked
-**GL parity** should only be changed with an explicit decision to diverge from
-`vtkOpenGLPolyDataMapper` / `vtkVolumeShaderComposer` behavior.
+Applied in this branch:
+
+- Correctness: §1.1-1.8, §2.1-2.11 (except items intentionally kept at GL
+  parity), §2.8 RTT parallel `tStart`, §2.9 fast-path `vDotR` clamp, and the
+  descending-rectilinear / glyph-derivative-NaN / 64-bit convert-index fixes.
+- Performance: §3.1 no-depth glyph pipelines, §3.2 shared scalar/density
+  gradient between gradient opacity and shading in both MV9 composite macros,
+  §3.5 precomputed MVPs, unused point varyings removed, O(1) fan boundary test.
+- Hygiene: §4.2 named volume flag fields (offsets unchanged), §4.4 `[[flat]]`
+  on triangle-invariant varyings, §4.5 initialized pick IDs, §4.6 dead
+  `fc_quadGrad` / `PeelUniforms` / unused fragment bindings removed.
+
+Items marked **GL parity** were intentionally left matching
+`vtkOpenGLPolyDataMapper` / `vtkVolumeShaderComposer`.
+
+## Still Not Applied
+
+- §3.2 reducing the 48 live `s##_j` values / MV9 register pressure.
+- §3.3 SIMD-group atomics (paused: the earlier SIMD experiment crashed under
+  `VTK_METAL_TEST_MM_SEG=1` and was reverted).
+- §3.4 blue-noise `constant` array -> R8 texture (correctness-neutral
+  micro-optimization; current array is bit-exact with GL).
+- §4.1 struct `static_assert`s.
+- §4.3 debug early returns (dead-code-eliminated in normal pipelines).
+- §4.6 deduplicating the four raymarch loops and auditing `vertex_main*`
+  unused stream bindings.

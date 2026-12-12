@@ -5614,6 +5614,10 @@ inline half4 marchVolumeUnified(
       half3 col##_j = half3(0.0h); \
       half opa##_j = 0.0h; \
       half maskLabel##_j = 0.0h; \
+      half4 sharedGrad##_j = half4(0.0h); \
+      half4 sharedDensityGrad##_j = half4(0.0h); \
+      bool sharedGradReady##_j = false; \
+      bool sharedDensityReady##_j = false; \
       if (!skip##_j) { \
         if (fc_transfer2D) { \
           half secondNorm##_j; \
@@ -5664,14 +5668,14 @@ inline half4 marchVolumeUnified(
       } \
       if (!skip##_j && fc_gradientOpacity) { \
         if (opa##_j > 0.0h && maskLabel##_j == 0.0h) { \
-          half4 gTmp##_j = computeGradientFast(volumeTexture, rPosC##_j, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor); \
-          if (fc_computeNormalFromOpacity) { \
-            half4 cached##_j = half4(0.0h); \
-            half4 gTmp2##_j = computeScalarAndDensityGradient(volumeTexture, transferFunctionTexture, transferFunctionTexture1, transferFunctionTexture2, transferFunctionTexture3, rPosC##_j, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor, scalarScale, scalarBias, cached##_j); \
-            opa##_j *= sampleGradientOpacity(gradientOpacityTexture, float(gTmp2##_j.w)); \
+          if (fc_computeNormalFromOpacity && !fc_normalTexture) { \
+            sharedGrad##_j = computeScalarAndDensityGradient(volumeTexture, transferFunctionTexture, transferFunctionTexture1, transferFunctionTexture2, transferFunctionTexture3, rPosC##_j, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor, scalarScale, scalarBias, sharedDensityGrad##_j); \
+            sharedDensityReady##_j = true; \
           } else { \
-            opa##_j *= sampleGradientOpacity(gradientOpacityTexture, float(gTmp##_j.w)); \
+            sharedGrad##_j = computeGradientFast(volumeTexture, rPosC##_j, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor); \
           } \
+          sharedGradReady##_j = true; \
+          opa##_j *= sampleGradientOpacity(gradientOpacityTexture, float(sharedGrad##_j.w)); \
         } \
       } \
       if (!skip##_j && fc_shading) { \
@@ -5681,9 +5685,9 @@ inline half4 marchVolumeUnified(
             half4 ns##_j = half4(normalTexture.sample(sVolume, rPosC##_j, level(0))); \
             n##_j = normalize(ns##_j.xyz * 2.0h - 1.0h); \
           } else if (fc_computeNormalFromOpacity) { \
-            n##_j = computeDensityGradientFast(volumeTexture, transferFunctionTexture, transferFunctionTexture1, transferFunctionTexture2, transferFunctionTexture3, rPosC##_j, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor, 0, scalarScale, scalarBias).xyz; \
+            n##_j = sharedDensityReady##_j ? sharedDensityGrad##_j.xyz : computeDensityGradientFast(volumeTexture, transferFunctionTexture, transferFunctionTexture1, transferFunctionTexture2, transferFunctionTexture3, rPosC##_j, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor, 0, scalarScale, scalarBias).xyz; \
           } else { \
-            n##_j = computeGradientFast(volumeTexture, rPosC##_j, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor).xyz; \
+            n##_j = sharedGradReady##_j ? sharedGrad##_j.xyz : computeGradientFast(volumeTexture, rPosC##_j, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor).xyz; \
           } \
           if (lightUniforms != nullptr && !fc_defaultLighting) { \
             col##_j = computeVolumeLighting(col##_j, n##_j, -viewDirHalf, ambientMat, diffuseMat, specularMat, shininessMat, *lightUniforms, volumeUniforms.volumeBoundsMin.xyz + (currentPoint + stepVec * (float)_j) * boundsSize); \
@@ -5910,6 +5914,10 @@ inline half4 marchVolumeUnified(
       half3 col = half3(0.0h); \
       half opa = 0.0h; \
       half maskLabel = 0.0h; \
+      half4 sharedGrad = half4(0.0h); \
+      half4 sharedDensityGrad = half4(0.0h); \
+      bool sharedGradReady = false; \
+      bool sharedDensityReady = false; \
       if (!skip) { \
         if (fc_transfer2D) { \
           half secondNorm; \
@@ -5960,14 +5968,14 @@ inline half4 marchVolumeUnified(
       } \
       if (!skip && fc_gradientOpacity) { \
         if (opa > 0.0h && maskLabel == 0.0h) { \
-          half4 gTmp = computeGradientFast(volumeTexture, rPosC, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor); \
-          if (fc_computeNormalFromOpacity) { \
-            half4 cached = half4(0.0h); \
-            half4 gTmp2 = computeScalarAndDensityGradient(volumeTexture, transferFunctionTexture, transferFunctionTexture1, transferFunctionTexture2, transferFunctionTexture3, rPosC, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor, scalarScale, scalarBias, cached); \
-            opa *= sampleGradientOpacity(gradientOpacityTexture, float(gTmp2.w)); \
+          if (fc_computeNormalFromOpacity && !fc_normalTexture) { \
+            sharedGrad = computeScalarAndDensityGradient(volumeTexture, transferFunctionTexture, transferFunctionTexture1, transferFunctionTexture2, transferFunctionTexture3, rPosC, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor, scalarScale, scalarBias, sharedDensityGrad); \
+            sharedDensityReady = true; \
           } else { \
-            opa *= sampleGradientOpacity(gradientOpacityTexture, float(gTmp.w)); \
+            sharedGrad = computeGradientFast(volumeTexture, rPosC, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor); \
           } \
+          sharedGradReady = true; \
+          opa *= sampleGradientOpacity(gradientOpacityTexture, float(sharedGrad.w)); \
         } \
       } \
       if (!skip && fc_shading) { \
@@ -5977,9 +5985,9 @@ inline half4 marchVolumeUnified(
             half4 ns = half4(normalTexture.sample(sVolume, rPosC, level(0))); \
             n = normalize(ns.xyz * 2.0h - 1.0h); \
           } else if (fc_computeNormalFromOpacity) { \
-            n = computeDensityGradientFast(volumeTexture, transferFunctionTexture, transferFunctionTexture1, transferFunctionTexture2, transferFunctionTexture3, rPosC, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor, 0, scalarScale, scalarBias).xyz; \
+            n = sharedDensityReady ? sharedDensityGrad.xyz : computeDensityGradientFast(volumeTexture, transferFunctionTexture, transferFunctionTexture1, transferFunctionTexture2, transferFunctionTexture3, rPosC, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor, 0, scalarScale, scalarBias).xyz; \
           } else { \
-            n = computeGradientFast(volumeTexture, rPosC, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor).xyz; \
+            n = sharedGradReady ? sharedGrad.xyz : computeGradientFast(volumeTexture, rPosC, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor).xyz; \
           } \
           if (lightUniforms != nullptr && !fc_defaultLighting) { \
             col = computeVolumeLighting(col, n, -viewDirHalf, ambientMat, diffuseMat, specularMat, shininessMat, *lightUniforms, volumeUniforms.volumeBoundsMin.xyz + (currentPoint + stepVec * (float)(mvk)) * boundsSize); \
