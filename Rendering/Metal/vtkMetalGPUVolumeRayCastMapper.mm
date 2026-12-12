@@ -102,7 +102,13 @@ struct VolumeMapperUniforms
   float CroppingPlanes[4];          // 480..495  (minX, maxX, minY, maxY)
   float CroppingPlanes2[4];         // 496..511  (minZ, maxZ, 0, 0)
   uint32_t CroppingBitmask;         // 512..515  (packed bitmask from GetCroppingRegionFlags)
-  float _padCropFlags[31];          // 516..639  (maintain total struct size)
+  float DebugIter;                  // 516  debug: METAL_ITER readback
+  float JitterScale;                // 520  active: VTK_METAL_TEST_JSCALE
+  float DisablePrefetch;            // 524  probe: VTK_METAL_TEST_NOPREFETCH
+  float ProbeZ;                     // 528  debug: VTK_METAL_TEST_PROBE_Z
+  float MinMaxProbe;                // 532  debug: MM_PROBE walk counters
+  float JitterQuantLevels;          // 536  active: VTK_METAL_TEST_JQUANT
+  float _padCropFlags[25];          // 540..639
   float UseCropping;                // 640
   float UseClipping;                // 644
   float NumClippingPlanes;          // 648
@@ -8046,14 +8052,13 @@ void* vtkMetalGPUVolumeRayCastMapper::GetOrCreateVolumePipeline(
       // with a uniform-supplied saturation exit must not share with the
       // legacy-latch ones.
       ((VolumeExitTheta() > 0.0f) ? 64u : 0u) |
-      // §17 dense bypass + volume nearest coarse + quadGrad; dense is §27.1
+      // §17 dense bypass + volume nearest coarse; dense is §27.1
       // auto (volume occupancy) with VTK_METAL_TEST_DENSE as force override.
       // Depth/camera-inside ride the per-frame depthKey/cameraKey locals above.
       (depthKey ? (1u<<16) : 0u) |
       (cameraKey ? (1u<<17) : 0u) |
       ((this->GetDenseBypassActive()) ? (1u<<18) : 0u) |
       ((std::getenv("VTK_METAL_TEST_VOLUME_NEAREST") != nullptr) ? (1u<<19) : 0u) |
-      ((std::getenv("VTK_METAL_TEST_QUAD_GRAD") != nullptr) ? (1u<<20) : 0u) |
       // w1-lean preamble decoupled from dispatch width (§26.10, default-ON §29;
       // VTK_METAL_TEST_W1PRE=0 opts out)
       (VolumeW1PreambleWanted() ? (1u<<21) : 0u) |
@@ -8278,8 +8283,6 @@ void* vtkMetalGPUVolumeRayCastMapper::GetOrCreateVolumePipeline(
     [constants setConstantValue:&dense type:MTLDataTypeBool withName:@"fc_dense"];
     BOOL volumeNearestCoarse = (std::getenv("VTK_METAL_TEST_VOLUME_NEAREST") != nullptr) ? YES : NO;
     [constants setConstantValue:&volumeNearestCoarse type:MTLDataTypeBool withName:@"fc_volumeNearestCoarse"];
-    BOOL quadGrad = (std::getenv("VTK_METAL_TEST_QUAD_GRAD") != nullptr) ? YES : NO;
-    [constants setConstantValue:&quadGrad type:MTLDataTypeBool withName:@"fc_quadGrad"];
     BOOL w1preamble = VolumeW1PreambleWanted() ? YES : NO;
     [constants setConstantValue:&w1preamble type:MTLDataTypeBool withName:@"fc_w1preamble"];
 
@@ -9126,49 +9129,49 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
   // Update uniforms
   VolumeMapperUniforms uniforms = {};
 
-  // Debug iter PPM: repurpose _padCropFlags[0] as a flag. When set, the shader
+  // Debug iter PPM: repurpose DebugIter as a flag. When set, the shader
   // outputs iteration count / 256 in the red channel instead of the normal
   // color, so a PNG/PPM readback gives the iter distribution.
-  uniforms._padCropFlags[0] = getenv("METAL_ITER") ? 1.0f : 0.0f;
+  uniforms.DebugIter = getenv("METAL_ITER") ? 1.0f : 0.0f;
 
-  // JSCALE probe (_padCropFlags[1], VTK_METAL_TEST_JSCALE): scales the
+  // JSCALE probe (JitterScale, VTK_METAL_TEST_JSCALE): scales the
   // per-pixel jitter phase spread toward the coherent j0 lattice
   // (1 + s*(noise-1)); always written so the shader sees a valid [0,1]
   // scale (default 1.0 = native j1; 0 = coherent j0-equivalent phase).
-  uniforms._padCropFlags[1] = 1.0f;
+  uniforms.JitterScale = 1.0f;
   if (const char* js = getenv("VTK_METAL_TEST_JSCALE"))
   {
     const float v = static_cast<float>(std::atof(js));
-    if (v >= 0.0f && v <= 1.0f) uniforms._padCropFlags[1] = v;
+    if (v >= 0.0f && v <= 1.0f) uniforms.JitterScale = v;
   }
 
-  // NOPREFETCH probe (_padCropFlags[2], VTK_METAL_TEST_NOPREFETCH): drop the
+  // NOPREFETCH probe (DisablePrefetch, VTK_METAL_TEST_NOPREFETCH): drop the
   // prefetch-ahead pipeline so the march issues one volume fetch per
   // iteration like OpenGL's composed loop.
-  if (getenv("VTK_METAL_TEST_NOPREFETCH")) uniforms._padCropFlags[2] = 1.0f;
+  if (getenv("VTK_METAL_TEST_NOPREFETCH")) uniforms.DisablePrefetch = 1.0f;
 
-  // TEMP probe z (_padCropFlags[3], VTK_METAL_TEST_PROBE_Z).
+  // TEMP probe z (ProbeZ, VTK_METAL_TEST_PROBE_Z).
   // VTK_METAL_TEST_PROBE_RAW=1 negates the value -> raw texture-plane probe.
   if (const char* pzv = getenv("VTK_METAL_TEST_PROBE_Z"))
   {
-    uniforms._padCropFlags[3] = static_cast<float>(std::atof(pzv));
+    uniforms.ProbeZ = static_cast<float>(std::atof(pzv));
     if (getenv("VTK_METAL_TEST_PROBE_RAW"))
-      uniforms._padCropFlags[3] = -uniforms._padCropFlags[3];
+      uniforms.ProbeZ = -uniforms.ProbeZ;
   }
 
-  // TEMP-DIAG minmax walk probe (_padCropFlags[4], MM_PROBE): with METAL_ITER,
+  // TEMP-DIAG minmax walk probe (MinMaxProbe, MM_PROBE): with METAL_ITER,
   // the debug exit returns the baseline march's visits/crossings/skipped-steps
   // instead of marchIter (R*64/G*16/B*64 decode). Investigation-only.
-  if (getenv("MM_PROBE")) uniforms._padCropFlags[4] = 1.0f;
+  if (getenv("MM_PROBE")) uniforms.MinMaxProbe = 1.0f;
 
   // JQUANT probe (§35, VTK_METAL_TEST_JQUANT=N): quantize the jitter phase to
   // N midpoint levels (see quantizeJitterPhase in MetalShaders.metal). Always
   // written (default 0 = off); the shader clamps to [2,64].
-  uniforms._padCropFlags[5] = 0.0f;
+  uniforms.JitterQuantLevels = 0.0f;
   if (const char* jq = getenv("VTK_METAL_TEST_JQUANT"))
   {
     const float v = static_cast<float>(std::atof(jq));
-    if (v >= 2.0f && v <= 64.0f) uniforms._padCropFlags[5] = v;
+    if (v >= 2.0f && v <= 64.0f) uniforms.JitterQuantLevels = v;
   }
 
   vtkNew<vtkMatrix4x4> modelMatrix;

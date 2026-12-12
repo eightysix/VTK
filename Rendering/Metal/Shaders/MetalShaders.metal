@@ -220,13 +220,13 @@ struct VertexOut {
   float2 uv;             // P5-5A: texture coordinates
   float2 scalarCoord;    // interpolated LUT texture coordinate (scalar-texture coloring)
   float3 modelPos;       // Optimized 6-plane clip validation
-  uint cellId;           // P2-8: flat-interpolated cell ID (1-based, 0=background)
-  uint propId;           // P2-8: flat-interpolated prop ID (1-based, 0=background)
-  uint compositeIndex;   // P2-8: flat-interpolated composite index (0 = no composite)
-  uint   edgeFlags;      // boundary-edge mask (indexed entry only)
-  float2 ePos0;          // window-space triangle corner positions (indexed entry only)
-  float2 ePos1;
-  float2 ePos2;
+  uint cellId [[flat]];           // P2-8: flat-interpolated cell ID (1-based, 0=background)
+  uint propId [[flat]];           // P2-8: flat-interpolated prop ID (1-based, 0=background)
+  uint compositeIndex [[flat]];   // P2-8: flat-interpolated composite index (0 = no composite)
+  uint   edgeFlags [[flat]];      // boundary-edge mask (indexed entry only)
+  float2 ePos0 [[flat]];          // window-space triangle corner positions (indexed entry only)
+  float2 ePos1 [[flat]];
+  float2 ePos2 [[flat]];
 };
 
 // Per-draw picking identity. propId is the renderer's PropArray index assigned
@@ -800,10 +800,7 @@ inline FragmentOutput makeFragmentOutput(FragmentColorAndIds v, thread const Ver
                                          float factor, float offset) {
   FragmentOutput out;
   out.color = v.color;
-  if (v.emitIds)
-  {
-    out.ids = v.ids;
-  }
+  out.ids = v.emitIds ? v.ids : uint4(0u);
   float cscale = length(float2(dfdx(in.position.z), dfdy(in.position.z)));
   out.depth = in.position.z + factor * cscale + offset / 65000.0;
   return out;
@@ -814,10 +811,7 @@ inline FragmentOutput makeFragmentOutput(FragmentColorAndIds v, thread const Ver
 inline FragmentOutputNoDepth makeFragmentOutputNoDepth(FragmentColorAndIds v) {
   FragmentOutputNoDepth out;
   out.color = v.color;
-  if (v.emitIds)
-  {
-    out.ids = v.ids;
-  }
+  out.ids = v.emitIds ? v.ids : uint4(0u);
   return out;
 }
 
@@ -828,7 +822,6 @@ fragment FragmentOutputNoDepth fragment_main_nodepth(VertexOut in [[stage_in]],
                               constant MaterialUniforms& material [[buffer(0)]],
                               constant LightUniforms& lights [[buffer(1)]],
                               constant SceneUniforms& scene [[buffer(2)]],
-                              constant CoincidentOffsetUniforms& coinOffset [[buffer(3)]],
                               constant EdgeUniforms& edge [[buffer(4)]],
                               constant ClipPlaneUniforms& clipPlanes [[buffer(5)]],
                               texture2d<float, access::read> cellColorTex [[texture(8)]],
@@ -1142,9 +1135,6 @@ struct PointVertexOut {
   float3 viewPos;
   float3 viewNormal;
   float4 pointColor;
-  float3 tangent;
-  float2 uv;
-  float2 lut_uv;
   float3 modelPos;
   uint cellId;
   uint propId;
@@ -1157,9 +1147,6 @@ vertex PointVertexOut vertex_point_main(
     constant SceneUniforms& scene [[buffer(1)]],
     constant packed_float3* point_normals [[buffer(2)]],
     constant float4* point_colors [[buffer(3)]],
-    constant packed_float3* point_tangents [[buffer(6)]],
-    constant float2* point_uvs [[buffer(7)]],
-    constant float2* point_color_uvs [[buffer(8)]],
     constant uint* pointCellIds [[buffer(11)]],
     constant PickIds& pickIds [[buffer(12)]]) {
   PointVertexOut out;
@@ -1172,9 +1159,6 @@ vertex PointVertexOut vertex_point_main(
   out.viewNormal = scene.normalMatrix * float3(point_normals[vertex_id]);
   out.point_size = 1.0;
   out.pointColor = point_colors[vertex_id];
-  out.tangent = scene.normalMatrix * float3(point_tangents[vertex_id]);
-  out.uv = point_uvs[vertex_id];
-  out.lut_uv = point_color_uvs[vertex_id];
   out.modelPos = pos;
   out.cellId = pointCellIds[vertex_id];
   out.propId = mapPropId(pickIds.propId);
@@ -1247,17 +1231,14 @@ fragment FragmentOutput fragment_point_main(PointVertexOut in [[stage_in]],
 // -----------------------------------------------------------------------
 struct PointShapedVertexOut {
   float4 position [[position]];
-  float3 viewPos;
-  float3 viewNormal;
+  float3 viewPos [[flat]];
+  float3 viewNormal [[flat]];
   float2 p_coord;
-  float4 pointColor;
-  float3 tangent;
-  float2 uv;
-  float2 lut_uv;
-  float3 modelPos;
-  uint cellId;
-  uint propId;
-  uint compositeIndex;
+  float4 pointColor [[flat]];
+  float3 modelPos [[flat]];
+  uint cellId [[flat]];
+  uint propId [[flat]];
+  uint compositeIndex [[flat]];
 };
 
 vertex PointShapedVertexOut vertex_point_shaped_main(
@@ -1268,9 +1249,6 @@ vertex PointShapedVertexOut vertex_point_shaped_main(
     constant SceneUniforms& scene [[buffer(2)]],
     constant packed_float3* point_normals [[buffer(3)]],
     constant float4* point_colors [[buffer(4)]],
-    constant packed_float3* point_tangents [[buffer(6)]],
-    constant float2* point_uvs [[buffer(7)]],
-    constant float2* point_color_uvs [[buffer(8)]],
     constant uint* shapedCellIds [[buffer(11)]],
     constant PickIds& pickIds [[buffer(12)]]) {
   
@@ -1293,9 +1271,6 @@ vertex PointShapedVertexOut vertex_point_shaped_main(
   out.viewNormal = scene.normalMatrix * float3(point_normals[point_id]);
   out.p_coord = corner;
   out.pointColor = point_colors[point_id];
-  out.tangent = scene.normalMatrix * float3(point_tangents[point_id]);
-  out.uv = point_uvs[point_id];
-  out.lut_uv = point_color_uvs[point_id];
   out.modelPos = pos;
   out.cellId = shapedCellIds[point_id];
   out.propId = mapPropId(pickIds.propId);
@@ -1815,27 +1790,6 @@ fragment OITAccumulateOutput fragment_miter_join_line_main_oit(
 // ---------------------------------------------------------------------------
 struct TessParams { uint numCells; uint cellIdOffset; uint writeEdgeFlags; uint hasUserEdgeFlags; };
 
-inline bool tessIsBoundary(uint a, uint b, constant uint* connectivity, uint inputOffset, uint npts) {
-  for (uint k = 0u; k < npts; ++k) {
-    uint x = connectivity[inputOffset + k];
-    uint y = connectivity[inputOffset + (k + 1u) % npts];
-    if ((x == a && y == b) || (x == b && y == a)) return true;
-  }
-  return false;
-}
-
-// A polygon edge (a -> b) is visible when it is a polygon boundary edge and,
-// when a user edge-flag attribute is present (hasUserEdgeFlags), the flag of
-// the edge's starting point is non-zero (GL AppendEdgeFlagIndexBuffer). When
-// hasUserEdgeFlags is 0 the flag term is skipped, so the boundary-only
-// behavior (all polygon edges) is preserved.
-inline bool tessEdgeVisible(uint a, uint b, constant uint* connectivity, uint inputOffset,
-                            uint npts, constant uint* edgeFlags, uint hasUserEdgeFlags) {
-  if (!tessIsBoundary(a, b, connectivity, inputOffset, npts)) return false;
-  if (hasUserEdgeFlags != 0u && edgeFlags[a] == 0u) return false;
-  return true;
-}
-
 kernel void polygonToTriangle(
     device uint* outConnectivity [[buffer(0)]],
     device float* edgeArray [[buffer(1)]],
@@ -1849,7 +1803,6 @@ kernel void polygonToTriangle(
     uint gid [[thread_position_in_grid]]) {
   if (gid >= params.numCells) return;
 
-  uint npts = offsets[gid + 1u] - offsets[gid];
   uint numTriangles = primitiveCounts[gid + 1u] - primitiveCounts[gid];
   uint outputOffset = primitiveCounts[gid] * 3u;
   uint inputOffset = offsets[gid];
@@ -1867,14 +1820,20 @@ kernel void polygonToTriangle(
     outConnectivity[outputOffset + 2u] = c2;
 
     // Single-pass surface edges: boundary mask is only needed when the
-    // indexed-entry pipeline is active, so skip the O(npts) boundary test
-    // entirely otherwise. When a user edge-flag attribute is present, an edge
-    // is additionally gated on the flag of its starting corner (GL
-    // val & mask semantics).
+    // indexed-entry pipeline is active, so skip the boundary test entirely
+    // otherwise. When a user edge-flag attribute is present, an edge is
+    // additionally gated on the flag of its starting corner (GL val & mask
+    // semantics).
     if (params.writeEdgeFlags != 0u) {
-      uint f12 = tessEdgeVisible(c1, c2, connectivity, inputOffset, npts, edgeFlags, params.hasUserEdgeFlags) ? 1u : 0u;
-      uint f20 = tessEdgeVisible(c2, c0, connectivity, inputOffset, npts, edgeFlags, params.hasUserEdgeFlags) ? 1u : 0u;
-      uint f01 = tessEdgeVisible(c0, c1, connectivity, inputOffset, npts, edgeFlags, params.hasUserEdgeFlags) ? 1u : 0u;
+      // Fan triangulation makes the boundary test O(1): (c1,c2) is always a
+      // polygon edge, (c0,c1) only for the first fan triangle, and (c2,c0) only
+      // for the last. When a user edge-flag attribute is present, the edge is
+      // additionally gated on the flag of its starting corner (GL
+      // val & mask semantics).
+      const bool hasUserFlags = params.hasUserEdgeFlags != 0u;
+      uint f12 = (!hasUserFlags || edgeFlags[c1] != 0u) ? 1u : 0u;
+      uint f20 = (i + 1u == numTriangles && (!hasUserFlags || edgeFlags[c2] != 0u)) ? 1u : 0u;
+      uint f01 = (i == 0u && (!hasUserFlags || edgeFlags[c0] != 0u)) ? 1u : 0u;
       uint packed = (f12) | (f20 << 1u) | (f01 << 2u);
       outEdgeFlags[outputOffset] = packed;
       outEdgeFlags[outputOffset + 1u] = packed;
@@ -2237,7 +2196,6 @@ fragment SliceSelectionFragmentOut fragment_slice_selection_main(Image2DVertexOu
 // ---------------------------------------------------------------------------
 // Depth Peeling Shaders
 // ---------------------------------------------------------------------------
-struct PeelUniforms { uint mode; uint peelPass; float2 viewportSize; };
 struct FullscreenVertexOut { float4 position [[position]]; float2 texCoord; };
 
 vertex FullscreenVertexOut vertex_fullscreen_main(uint vertex_id [[vertex_id]]) {
@@ -2337,13 +2295,7 @@ struct PeelPassOutput { float4 backTemp  [[color(0)]]; float4 frontDest [[color(
 
 fragment PeelInitOutput fragment_peel_init(
     VertexOut in [[stage_in]],
-    constant MaterialUniforms& material [[buffer(0)]],
-    constant LightUniforms& lights [[buffer(1)]],
-    constant SceneUniforms& scene [[buffer(2)]],
-    constant CoincidentOffsetUniforms& coinOffset [[buffer(3)]],
-    constant ClipPlaneUniforms& clipPlanes [[buffer(5)]],
-    texture2d<float> actorTexture [[texture(0)]],
-    sampler actorSampler [[sampler(0)]]) {
+    constant ClipPlaneUniforms& clipPlanes [[buffer(5)]]) {
   
   if (isClipped(in.modelPos, clipPlanes)) discard_fragment();
 
@@ -2498,11 +2450,11 @@ struct GlyphVertexOut {
   float4 position [[position]];
   float3 viewPos;
   float3 viewNormal;
-  float4 glyphColor;
+  float4 glyphColor [[flat]];
   float3 modelPos;
-  uint cellId;
-  uint propId;
-  uint compositeIndex;
+  uint cellId [[flat]];
+  uint propId [[flat]];
+  uint compositeIndex [[flat]];
 };
 
 // Point glyphs write [[point_size]], which is only valid for point topology.
@@ -2512,11 +2464,11 @@ struct GlyphPointVertexOut {
   float4 position [[position]];
   float3 viewPos;
   float3 viewNormal;
-  float4 glyphColor;
+  float4 glyphColor [[flat]];
   float3 modelPos;
-  uint cellId;
-  uint propId;
-  uint compositeIndex;
+  uint cellId [[flat]];
+  uint propId [[flat]];
+  uint compositeIndex [[flat]];
   float point_size [[point_size]];
 };
 
@@ -2895,8 +2847,6 @@ constant bool fc_useCameraInside [[function_constant(47)]];
 constant bool fc_dense [[function_constant(48)]];
 // Volume scalar nearest for coarse SD4 4x stride (§17 world stride): 1 vs 8 texels, -10% thr 2.02
 constant bool fc_volumeNearestCoarse [[function_constant(49)]];
-// Quad-coop grad §13.5: 4 sC share 24->4 fetches via quad_shuffle, ~30% SD0.5 thr0 if pos+dx coherence
-constant bool fc_quadGrad [[function_constant(51)]];
 // w1-lean preamble decoupled from dispatch width (§26.10): per-cell
 // incremental walk without warp/block/super machinery for any batch width
 constant bool fc_w1preamble [[function_constant(50)]];
@@ -2942,7 +2892,13 @@ struct VolumeMapperUniforms {
   float4 croppingPlanes;
   float4 croppingPlanes2;
   uint croppingBitmask;
-  float _padCropFlags[31];
+  float DebugIter;             // debug: METAL_ITER iteration-count readback
+  float JitterScale;           // active: jitter phase spread scale (VTK_METAL_TEST_JSCALE)
+  float DisablePrefetch;       // probe: VTK_METAL_TEST_NOPREFETCH
+  float ProbeZ;                // debug: VTK_METAL_TEST_PROBE_Z
+  float MinMaxProbe;           // debug: MM_PROBE walk counters
+  float JitterQuantLevels;     // active: VTK_METAL_TEST_JQUANT midpoint levels
+  float _padCropFlags[25];     // 540..639
   float useCropping;
   float useClipping;
   float numClippingPlanes;
@@ -4015,19 +3971,6 @@ inline half4 computeGradientFast(texture3d<float> volTex, float3 pos,
     float3 gradTex = float3(rawGrad) / max(gradStep, 1e-8);
     return normalizedGradient(gradTex, volumeToTexture, gradNormFactor);
   }
-  if (fc_quadGrad) {
-    // Quad-coop §13.5 prototype disabled: dfdx/quad_shuffle gave thr 69/26829 >>5 for NIFTI SD4/SD0.5, not thr0
-    // Keep fallback to 6-fetch to keep thr 0 and compile clean; use VTK_METAL_TEST_QUAD_GRAD=1 for A/B but no win yet
-    half sPX = half(sampleVolumeScalar(volTex, pos + float3(gradStep.x, 0, 0)));
-    half sNX = half(sampleVolumeScalar(volTex, pos - float3(gradStep.x, 0, 0)));
-    half sPY = half(sampleVolumeScalar(volTex, pos + float3(0, gradStep.y, 0)));
-    half sNY = half(sampleVolumeScalar(volTex, pos - float3(0, gradStep.y, 0)));
-    half sPZ = half(sampleVolumeScalar(volTex, pos + float3(0, 0, gradStep.z)));
-    half sNZ = half(sampleVolumeScalar(volTex, pos - float3(0, 0, gradStep.z)));
-    half3 rawGrad = half3(sPX - sNX, sPY - sNY, sPZ - sNZ);
-    float3 gradTex = float3(rawGrad) / max(gradStep, 1e-8);
-    return normalizedGradient(gradTex, volumeToTexture, gradNormFactor);
-  }
   half sPX = half(sampleVolumeScalar(volTex, pos + float3(gradStep.x, 0, 0)));
   half sNX = half(sampleVolumeScalar(volTex, pos - float3(gradStep.x, 0, 0)));
   half sPY = half(sampleVolumeScalar(volTex, pos + float3(0, gradStep.y, 0)));
@@ -4804,10 +4747,10 @@ inline half4 marchVolumeUnified(
   half additiveSum = 0.0h;     // Additive: sum(opacity * scalar)
   bool firstBlendSample = true;
 
-  // Debug iter counter (enabled by _padCropFlags[0] > 0.5 uniform flag).
+  // Debug iter counter (enabled by DebugIter > 0.5 uniform flag).
   int marchIter = 0;
 
-  // TEMP-DIAG minmax walk probe (MM_PROBE env -> _padCropFlags[4]): counts
+  // TEMP-DIAG minmax walk probe (MM_PROBE env -> MinMaxProbe): counts
   // loop iterations walked, lattice cell crossings (= R8 fetches) and sample
   // steps consumed by empty-cell jumps in the baseline march. With METAL_ITER
   // set, the debug exit returns them instead of marchIter
@@ -4836,7 +4779,7 @@ inline half4 marchVolumeUnified(
   float3 texLocalPos = (volumeUniforms.volumeToTexture *
       float4(volumeUniforms.volumeBoundsMin.xyz + currentPoint * boundsSize, 1.0)).xyz;
   float3 evalPoint = cellToPointTextureCoord(texLocalPos, ctpScale, ctpOffset);
-  // NOPREFETCH probe (_padCropFlags[2], env VTK_METAL_TEST_NOPREFETCH): the
+  // NOPREFETCH probe (DisablePrefetch, env VTK_METAL_TEST_NOPREFETCH): the
   // OpenGL loop issues ONE volume fetch per iteration and consumes it
   // immediately; this march additionally keeps sample i+1 in flight. Under a
   // per-pixel-jittered field that doubles the distinct cache lines each warp
@@ -4845,7 +4788,7 @@ inline half4 marchVolumeUnified(
   // discipline). Default 0 keeps legacy behavior.
   float prefetchScalar = 0.0;
   bool prefetchValid = false;
-  if (volumeUniforms._padCropFlags[2] < 0.5f)
+  if (volumeUniforms.DisablePrefetch < 0.5f)
   {
     prefetchScalar = sampleVolumeScalar(volumeTexture,
         rectilinearSamplePosition(evalPoint, doRectilinear, rectCoords, volumeUniforms));
@@ -5383,7 +5326,7 @@ inline half4 marchVolumeUnified(
         texLocalPos += texStep;
         evalPoint += evalStep;
 
-        if (volumeUniforms._padCropFlags[2] < 0.5f && i + 1 < maxSteps) {
+        if (volumeUniforms.DisablePrefetch < 0.5f && i + 1 < maxSteps) {
           prefetchScalar = sampleVolumeScalar(volumeTexture,
               rectilinearSamplePosition(evalPoint, doRectilinear, rectCoords, volumeUniforms));
           if (doMask) {
@@ -7626,7 +7569,7 @@ inline half4 marchVolumeUnified(
     texLocalPos += texStep;
     evalPoint += evalStep;
 
-    if (volumeUniforms._padCropFlags[2] < 0.5f && i + 1 < maxSteps) {
+    if (volumeUniforms.DisablePrefetch < 0.5f && i + 1 < maxSteps) {
       prefetchScalar = sampleVolumeScalar(volumeTexture,
           rectilinearSamplePosition(evalPoint, doRectilinear, rectCoords, volumeUniforms));
       if (doMask) {
@@ -7772,12 +7715,12 @@ inline half4 marchVolumeUnified(
   half wlScale = half(volumeUniforms.finalColorScale);
   half wlBias = half(volumeUniforms.finalColorBias);
   finalColor.rgb = finalColor.rgb * wlScale + wlBias * finalColor.a;
-  if (volumeUniforms._padCropFlags[0] > 0.5f) {
-    // TEMP-DIAG minmax walk probe (MM_PROBE -> _padCropFlags[4]): return the
+  if (volumeUniforms.DebugIter > 0.5f) {
+    // TEMP-DIAG minmax walk probe (MM_PROBE -> MinMaxProbe): return the
     // baseline-march counters instead of marchIter. Encodes store byte =
     // count/scale (value = count/(scale*255)): visits = R*32, crossings =
     // G*8, skippedSteps = B*32. Caps: 8160 / 2040 / 8160.
-    if (volumeUniforms._padCropFlags[4] > 0.5f) {
+    if (volumeUniforms.MinMaxProbe > 0.5f) {
       return half4(
           half(min(float(mmVisits) * (1.0f / (32.0f * 255.0f)), 1.0f)),
           half(min(float(mmCross) * (1.0f / (8.0f * 255.0f)), 1.0f)),
@@ -7844,16 +7787,16 @@ inline half4 marchVolume(
             ? sampleIGNJitter(screenPos, volumeUniforms.jitterBlockSize)
             : sampleJitterNoise(screenPos, volumeUniforms.viewportSize.y, volumeUniforms.jitterBlockSize))
       : 1.0f);
-  // JQUANT probe (§35, _padCropFlags[5]): quantize the sampled phase to N
+  // JQUANT probe (§35, JitterQuantLevels): quantize the sampled phase to N
   // midpoint levels; guarded to jittered pixels only so J0 (jSel=1.0) is exact.
   if (volumeUniforms.useJittering > 0.5f)
-    jSel = quantizeJitterPhase(jSel, volumeUniforms._padCropFlags[5]);
-  // JSCALE probe (_padCropFlags[1], env VTK_METAL_TEST_JSCALE): shrink the
+    jSel = quantizeJitterPhase(jSel, volumeUniforms.JitterQuantLevels);
+  // JSCALE probe (JitterScale, env VTK_METAL_TEST_JSCALE): shrink the
   // per-pixel phase spread toward the coherent j0 lattice via
   // 1 + s*(noise-1), keeping the noise tap/ALU and trip counts identical.
   // s=1 -> native j1; s=0 -> coherent j0-equivalent start phase. The CPU fill
   // always writes this slot (default 1.0); out-of-range values read as 1.0.
-  float jScale = volumeUniforms._padCropFlags[1];
+  float jScale = volumeUniforms.JitterScale;
   jScale = (jScale >= 0.0f && jScale <= 1.0f) ? jScale : 1.0f;
   float jitter = mix(1.0f, jSel, jScale) * stepSize;
   float tStart = dot(entryPoint - cameraPos, rayDir);
@@ -7975,10 +7918,10 @@ fragment VolumeFragmentOut fragment_volume_main(
   // combined with VTK_METAL_TEST_RG8): render sampleVolumeScalar at fixed
   // z=0.5 over screen UV to validate the volume path decoupled from the
   // march. Investigation-only.
-  if (volumeUniforms._padCropFlags[2] > 0.5f)
+  if (volumeUniforms.DisablePrefetch > 0.5f)
   {
     float2 uv = (in.position.xy + 0.5) / volumeUniforms.viewportSize;
-    float pz = volumeUniforms._padCropFlags[3];
+    float pz = volumeUniforms.ProbeZ;
     // TEMP-DIAG (VTK_METAL_TEST_PROBE_RAW): flags[3] < 0 renders the RAW
     // texture plane i=|pz| directly — shows what the GPU texture holds,
     // independent of any swizzle logic.
@@ -8173,10 +8116,10 @@ fragment VolumeFragmentOut fragment_volume_fullscreen_main(
   // combined with VTK_METAL_TEST_RG8): render sampleVolumeScalar at fixed
   // z=0.5 over screen UV to validate the volume path decoupled from the
   // march. Investigation-only.
-  if (volumeUniforms._padCropFlags[2] > 0.5f)
+  if (volumeUniforms.DisablePrefetch > 0.5f)
   {
     float2 uv = (in.position.xy + 0.5) / volumeUniforms.viewportSize;
-    float pz = volumeUniforms._padCropFlags[3];
+    float pz = volumeUniforms.ProbeZ;
     // TEMP-DIAG (VTK_METAL_TEST_PROBE_RAW): flags[3] < 0 renders the RAW
     // texture plane i=|pz| directly — shows what the GPU texture holds,
     // independent of any swizzle logic.
@@ -8352,7 +8295,7 @@ fragment VolumeFragmentOutRTT fragment_volume_rtt_main(
       : 1.0) * stepSize;
   // JQUANT (§35): quantize the jittered phase only; J0 (1.0 fallback) is exact.
   if (volumeUniforms.useJittering > 0.5f)
-    jitter = quantizeJitterPhase(jitter / stepSize, volumeUniforms._padCropFlags[5]) * stepSize;
+    jitter = quantizeJitterPhase(jitter / stepSize, volumeUniforms.JitterQuantLevels) * stepSize;
   // Start at the entry point setupVolumeRay produced (box + near-plane +
   // clip-plane adjusted). For parallel rays rayOrigin is the proxy entry, so
   // the distance must be measured from rayOrigin; the old parallel ? 0.0 form
@@ -8654,7 +8597,7 @@ fragment VolumeFragmentOut fragment_volume_grid_traversal_main(
         : 1.0 * stepSize;
     // JQUANT (§35): quantize the jittered phase only.
     if (volumeUniforms.useJittering > 0.5f)
-      jitter = quantizeJitterPhase(jitter / stepSize, volumeUniforms._padCropFlags[5]) * stepSize;
+      jitter = quantizeJitterPhase(jitter / stepSize, volumeUniforms.JitterQuantLevels) * stepSize;
 
     // Grid traversal loop
     half3 color = 0.0h;
@@ -8796,8 +8739,8 @@ fragment VolumeAtlasOut fragment_volume_ray_atlas(
       : 1.0f);
   // JQUANT (§35): keep segment-builder lattice identical to the march above.
   if (volumeUniforms.useJittering > 0.5f)
-    jSel = quantizeJitterPhase(jSel, volumeUniforms._padCropFlags[5]);
-  float jScale = volumeUniforms._padCropFlags[1];
+    jSel = quantizeJitterPhase(jSel, volumeUniforms.JitterQuantLevels);
+  float jScale = volumeUniforms.JitterScale;
   jScale = (jScale >= 0.0f && jScale <= 1.0f) ? jScale : 1.0f;
   float jitter = mix(1.0f, jSel, jScale) * stepSize;
   float tStart = dot(s.entryPoint - rayOrigin, rayDir);
@@ -8934,8 +8877,8 @@ inline bool synthesizeAtlasRay(
       : 1.0f);
   // JQUANT (§35): keep builder lattice identical to the march.
   if (volumeUniforms.useJittering > 0.5f)
-    jSel = quantizeJitterPhase(jSel, volumeUniforms._padCropFlags[5]);
-  float jScale = volumeUniforms._padCropFlags[1];
+    jSel = quantizeJitterPhase(jSel, volumeUniforms.JitterQuantLevels);
+  float jScale = volumeUniforms.JitterScale;
   jScale = (jScale >= 0.0f && jScale <= 1.0f) ? jScale : 1.0f;
   float jitter = mix(1.0f, jSel, jScale) * stepSize;
   float tStart = dot(s.entryPoint - rayOrigin, rayDir);
