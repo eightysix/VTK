@@ -403,8 +403,9 @@ Applied in this branch:
   `size_t`).
 - Performance: §3.1 (no-depth glyph Tri/Line pipelines), §3.2 (one shared
   scalar/density gradient between gradient opacity and shading in both MV9
-  composite macros), §3.5 (precomputed MVPs, unused point varyings removed,
-  O(1) fan boundary test).
+  composite macros; default pipelines dead-strip the 48/32-wide rungs unless
+  `fc_fragBatch` selects them), §3.5 (precomputed MVPs, unused point varyings
+  removed, O(1) fan boundary test).
 - Hygiene: §4.1 (`offsetof` asserts for the promoted flag fields), §4.2
   (`_padCropFlags` slots promoted to named fields with unchanged offsets),
   §4.4 (`[[flat]]` on triangle-invariant varyings), §4.5 (pick IDs initialized
@@ -417,7 +418,9 @@ Items marked **GL parity** were intentionally left matching
 ## Still Not Applied
 
 - §1.6 `fc_segHop` batch/gap re-sync (output-safe missed optimization).
-- §3.2 reducing the 48 live `s##_j` values / MV9 register pressure.
+- §3.2 performance validation of the MV9 register diet (the functional
+  `VTK_METAL_TEST_FRAG_BATCH=48` path passes, but occupancy/FPS still need a
+  Metal benchmark).
 - §3.3 SIMD-group atomics (paused: the earlier SIMD experiment crashed under
   `VTK_METAL_TEST_MM_SEG=1` and was reverted).
 - §3.4 blue-noise `constant` array -> R8 texture (correctness-neutral
@@ -439,5 +442,6 @@ The suites pass, but these applied fixes are not directly exercised:
 - §2.4 non-identity (`volumeToTexture`) skip math.
 - §2.8 parallel projection combined with clipping in the RTT path.
 - §2.6 primitives crossing the camera plane and zero-derivative line fragments.
+- §3.2 occupancy/FPS effect of compiling out the 48/32 MV9 rungs.
 - §2.9 low-shininess volume specular.
 - §3.2 gradient opacity + shading + `ComputeNormalFromOpacity` combinations.

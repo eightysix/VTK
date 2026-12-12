@@ -6361,8 +6361,11 @@ inline half4 marchVolumeUnified(
             MV9_COMPOSITE(0)
             MV9_ADVANCE(1)
         } else if (fc_fineSD || (!fc_shading && !fc_gradientOpacity)) {
-          // fine SD0.5 or coarse lean (DICOM 16) keep 48..2/1, coarse shade (NIFTI 2) only 2/1 dead-strip 48/32/16/8/4 thr0
-          if (batchCap >= 48 && i + 48 <= steps)
+          // Default caps top out at 16 (fine) / 8 / 2, so 48/32 are reachable
+          // only when fc_fragBatch explicitly selects them. Gate on the
+          // compile-time constant so default pipelines dead-strip those wide
+          // bodies (48 live s##_j scalars) instead of allocating for them.
+          if (fc_fragBatch >= 48 && batchCap >= 48 && i + 48 <= steps)
           {
             MV9_FETCH(0)
             MV9_FETCH(1)
@@ -6462,7 +6465,7 @@ inline half4 marchVolumeUnified(
             MV9_COMPOSITE(47)
             MV9_ADVANCE(48)
           }
-          else if (batchCap >= 32 && i + 32 <= steps)
+          else if (fc_fragBatch >= 32 && batchCap >= 32 && i + 32 <= steps)
           {
             MV9_FETCH(0)
             MV9_FETCH(1)
