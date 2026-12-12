@@ -381,29 +381,62 @@ Every bullet from the reviewed analysis, mapped to its verification section:
 
 ## Implementation Status
 
+The section text above records the verified pre-fix state; its line references
+predate the fixes in this branch. Current status:
+
 Applied in this branch:
 
-- Correctness: §1.1-1.8, §2.1-2.11 (except items intentionally kept at GL
-  parity), §2.8 RTT parallel `tStart`, §2.9 fast-path `vDotR` clamp, and the
-  descending-rectilinear / glyph-derivative-NaN / 64-bit convert-index fixes.
-- Performance: §3.1 no-depth glyph pipelines, §3.2 shared scalar/density
-  gradient between gradient opacity and shading in both MV9 composite macros,
-  §3.5 precomputed MVPs, unused point varyings removed, O(1) fan boundary test.
-- Hygiene: §4.2 named volume flag fields (offsets unchanged), §4.4 `[[flat]]`
-  on triangle-invariant varyings, §4.5 initialized pick IDs, §4.6 dead
-  `fc_quadGrad` / `PeelUniforms` / unused fragment bindings removed.
+- Correctness: §1.1 (writer/reader agree; dead `curBlockSolid`/`solidRun`
+  removed), §1.2 (debug mirror moved to `buildFlags` bit 2), §1.3 (`maxGaps`
+  capped at 16), §1.4 (glyph `modelPos` transformed), §1.5 (per-sample MV9
+  opacity/`tTerminateMax` latch), §1.7 (descending rectilinear UVs no longer
+  negated), §1.8 (`bpsI >= 1` and super leaps gated to exact 64-cell tiles).
+- Correctness: §2.1 (two-sided reflection uses unflipped `nDotL`), §2.2 (zero
+  derivative-cross NaN guard), §2.3 (MV9 uses the center+6-neighbor blanking
+  helper), §2.4 (skip distances derived from `evalStep`), §2.5
+  (`sampleVolumeTexel` swizzle; `fc_gradNearest` uses the RG8-aware scalar
+  helper), §2.7 (grid traversal limited to `COMPOSITE_BLEND`), §2.8 (RTT
+  `tStart` measures from `rayOrigin` to the clipped entry), §2.9 (fast
+  specular skip gated to `shininess >= 10`), §2.11 (`srcIdx` widened to
+  `size_t`).
+- Performance: §3.1 (no-depth glyph Tri/Line pipelines), §3.2 (one shared
+  scalar/density gradient between gradient opacity and shading in both MV9
+  composite macros), §3.5 (precomputed MVPs, unused point varyings removed,
+  O(1) fan boundary test).
+- Hygiene: §4.1 (`offsetof` asserts for the promoted flag fields), §4.2
+  (`_padCropFlags` slots promoted to named fields with unchanged offsets),
+  §4.4 (`[[flat]]` on triangle-invariant varyings), §4.5 (pick IDs initialized
+  to zero), §4.6 (dead `fc_quadGrad`/`PeelUniforms`/unused fragment bindings
+  removed).
 
 Items marked **GL parity** were intentionally left matching
 `vtkOpenGLPolyDataMapper` / `vtkVolumeShaderComposer`.
 
 ## Still Not Applied
 
+- §1.6 `fc_segHop` batch/gap re-sync (output-safe missed optimization).
+- §2.6 `w > 0` guards in the five projected-position vertex paths and the
+  zero-derivative `lineDerivativeNormal` guard.
 - §3.2 reducing the 48 live `s##_j` values / MV9 register pressure.
 - §3.3 SIMD-group atomics (paused: the earlier SIMD experiment crashed under
   `VTK_METAL_TEST_MM_SEG=1` and was reverted).
 - §3.4 blue-noise `constant` array -> R8 texture (correctness-neutral
   micro-optimization; current array is bit-exact with GL).
-- §4.1 struct `static_assert`s.
+- §3.5 reducing the three `triPos` reads per indexed-edge vertex.
+- §4.1 asserts for the remaining uniform structs.
+- §4.2 compile-time gating of the pure-debug flag fields.
 - §4.3 debug early returns (dead-code-eliminated in normal pipelines).
-- §4.6 deduplicating the four raymarch loops and auditing `vertex_main*`
-  unused stream bindings.
+- §4.6 deduplicating the four raymarch loops, the `vertex_main*` unused stream
+  binding audit, and the unconfirmed "duplicate `else if`" claim.
+
+## Test-Coverage Gaps
+
+The suites pass, but these applied fixes are not directly exercised:
+
+- §1.4 instanced glyphs combined with clip planes.
+- §1.5 variant-9 depth termination / opacity batch latch.
+- §1.7 descending rectilinear grids.
+- §2.4 non-identity (`volumeToTexture`) skip math.
+- §2.8 parallel projection combined with clipping in the RTT path.
+- §2.9 low-shininess volume specular.
+- §3.2 gradient opacity + shading + `ComputeNormalFromOpacity` combinations.

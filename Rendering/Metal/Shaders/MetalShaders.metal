@@ -3820,8 +3820,8 @@ inline float3 rectilinearSampleCoord(float3 dataPosWorld,
     float xNext = rectCoords[n - 1][j];
     if (xNext < xPrev) {
       // Descending curve: reverse binary search directly on the descending
-      // coordinate array. The sign flip below matches the OpenGL
-      // sign(in_cellSpacing) remap for descending grids.
+      // coordinate array, then map the index back to the same non-negative
+      // (lo + p)/n texture coordinate as the ascending case.
       int lo = 0;
       int hi = n - 1;
       while (lo < hi) {
