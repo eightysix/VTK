@@ -410,11 +410,13 @@ Applied in this branch:
   array is replaced by one shared 64x64 R8Unorm texture; both the default
   per-pixel and `VTK_METAL_TEST_JITTER_BLOCKFIELD` stretched-block paths
   render).
-- Hygiene: §4.1 (`offsetof` asserts for the promoted flag fields), §4.2
-  (`_padCropFlags` slots promoted to named fields with unchanged offsets),
-  §4.4 (`[[flat]]` on triangle-invariant varyings), §4.5 (pick IDs initialized
-  to zero), §4.6 (dead `fc_quadGrad`/`PeelUniforms`/unused fragment bindings
-  removed).
+- Hygiene: §4.1 (`offsetof` asserts for the promoted flag fields plus
+  `PerBlockData`/`GridTraversalUniforms` fields), §4.2 (`_padCropFlags` slots
+  promoted to named fields with unchanged offsets), §4.4 (`[[flat]]` on
+  triangle-invariant varyings), §4.5 (pick IDs initialized to zero), §4.6
+  (dead `fc_quadGrad`/`PeelUniforms`/unused fragment bindings removed; lean
+  surface pipelines now skip the color/UV/cell-ID/scalar-coordinate vertex
+  streams they compile out).
 
 Items marked **GL parity** were intentionally left matching
 `vtkOpenGLPolyDataMapper` / `vtkVolumeShaderComposer`.
@@ -428,11 +430,10 @@ Items marked **GL parity** were intentionally left matching
 - §3.3 SIMD-group atomics (paused: the earlier SIMD experiment crashed under
   `VTK_METAL_TEST_MM_SEG=1` and was reverted).
 - §3.5 reducing the three `triPos` reads per indexed-edge vertex.
-- §4.1 asserts for the remaining uniform structs.
 - §4.2 compile-time gating of the pure-debug flag fields.
 - §4.3 debug early returns (dead-code-eliminated in normal pipelines).
-- §4.6 deduplicating the four raymarch loops, the `vertex_main*` unused stream
-  binding audit, and the unconfirmed "duplicate `else if`" claim.
+- §4.6 deduplicating the four raymarch loops and the unconfirmed
+  "duplicate `else if`" claim.
 
 ## Test-Coverage Gaps
 

@@ -2047,6 +2047,10 @@ void vtkMetalPolyDataMapper::RebuildRenderBundle(
       this->Internals->PointPositionBuffer;
 
   // --- Triangle drawing ---
+  // Stream mask used to skip vertex buffers the specialized lean surface
+  // pipeline does not read. Peel/OIT and the full-feature fallback keep all
+  // bits set.
+  uint32_t surfaceStreamMask = 0x3FFu; // all 10 surface feature bits
   bool skipTriangleDraw = false;
   if (drawTriangles)
   {
@@ -2122,6 +2126,10 @@ void vtkMetalPolyDataMapper::RebuildRenderBundle(
       {
         triPipeline = this->Internals->TrianglePipeline;
       }
+      else
+      {
+        surfaceStreamMask = drawMask;
+      }
       recordPipeline(triPipeline);
     }
     if (!skipTriangleDraw)
@@ -2131,7 +2139,8 @@ void vtkMetalPolyDataMapper::RebuildRenderBundle(
       {
         recordVBuf(this->Internals->VertexNormalBuffer, 0, 1);
       }
-      if (this->Internals->SurfaceColorBuffer)
+      if ((surfaceStreamMask & this->Internals->kSurfaceFeatureColors) &&
+          this->Internals->SurfaceColorBuffer)
       {
         recordVBuf(this->Internals->SurfaceColorBuffer, 0, 3);
       }
@@ -2164,21 +2173,38 @@ void vtkMetalPolyDataMapper::RebuildRenderBundle(
         recordFBuf(this->Internals->ClipPlaneBuffer, 0, 5);
         recordVBuf(this->Internals->ClipPlaneBuffer, 0, 5);
       }
-      // P1-3: Fallback-safe cell ID binding for triangles (vertex stage)
-      if (this->Internals->TriangleCellIdBuffer)
+      if (surfaceStreamMask & this->Internals->kSurfaceFeatureEmitIds)
       {
-        recordVBuf(this->Internals->TriangleCellIdBuffer, 0, 6);
-      }
-      else if (this->Internals->ZeroTriangleCellIdBuffer)
-      {
-        recordVBuf(this->Internals->ZeroTriangleCellIdBuffer, 0, 6);
+        // P1-3: Fallback-safe cell ID binding for triangles (vertex stage)
+        if (this->Internals->TriangleCellIdBuffer)
+        {
+          recordVBuf(this->Internals->TriangleCellIdBuffer, 0, 6);
+        }
+        else if (this->Internals->ZeroTriangleCellIdBuffer)
+        {
+          recordVBuf(this->Internals->ZeroTriangleCellIdBuffer, 0, 6);
+        }
+
+        if (this->Internals->CellPrimitiveIdBuffer)
+        {
+          recordFBuf(this->Internals->CellPrimitiveIdBuffer, 0, 7);
+        }
+        else if (this->Internals->ZeroCellPrimitiveIdBuffer)
+        {
+          recordFBuf(this->Internals->ZeroCellPrimitiveIdBuffer, 0, 7);
+        }
+
+        if (this->Internals->PropIdBuffer)
+        {
+          recordVBuf(this->Internals->PropIdBuffer, 0, 7);
+        }
       }
 
       // Per-cell color port: per-primitive cell RGBA (texture(8), fetched
-      // through the texture unit like GL's textureC) + exact cell id for the
-      // fragment shader (buffer(7)). The 1x1 white DefaultTexture covers the
-      // all-true full-feature pipelines used by plain per-vertex actors — the
-      // shader only reads the texture when kSceneFlagHasCellTexture is set.
+      // through the texture unit like GL's textureC). The 1x1 white
+      // DefaultTexture covers the all-true full-feature pipelines used by
+      // plain per-vertex actors — the shader only reads the texture when
+      // kSceneFlagHasCellTexture is set.
       id<MTLTexture> cellColorTex = this->Internals->CellColorTexture;
       if (!cellColorTex)
       {
@@ -2186,42 +2212,32 @@ void vtkMetalPolyDataMapper::RebuildRenderBundle(
       }
       recordFTex(cellColorTex, 8);
 
-      if (this->Internals->CellPrimitiveIdBuffer)
-      {
-        recordFBuf(this->Internals->CellPrimitiveIdBuffer, 0, 7);
-      }
-      else if (this->Internals->ZeroCellPrimitiveIdBuffer)
-      {
-        recordFBuf(this->Internals->ZeroCellPrimitiveIdBuffer, 0, 7);
-      }
-
-      if (this->Internals->PropIdBuffer)
-      {
-        recordVBuf(this->Internals->PropIdBuffer, 0, 7);
-      }
-
       // P1-3: Fallback-safe UV binding for triangles (vertex stage)
-      if (this->Internals->TriangleUVBuffer)
+      if ((surfaceStreamMask & this->Internals->kSurfaceFeatureTexture) &&
+          this->Internals->TriangleUVBuffer)
       {
         recordVBuf(this->Internals->TriangleUVBuffer, 0, 8);
       }
-      else if (this->Internals->ZeroTriangleUVBuffer)
+      else if ((surfaceStreamMask & this->Internals->kSurfaceFeatureTexture) &&
+               this->Internals->ZeroTriangleUVBuffer)
       {
         recordVBuf(this->Internals->ZeroTriangleUVBuffer, 0, 8);
       }
 
       // P1-1B: Scalar-texture coloring — per-vertex scalar coordinates
-      // (buffer(12)) and the LUT (fragment texture(9) /
-      // sampler(1)). Read only by the surface/OIT/peel fragments when the
-      // kHasScalarLUT constant and the runtime kSceneFlagHasScalarLUT are both
-      // on; plain actors get a valid zero/white fallback binding.
-      if (this->Internals->ScalarCoordBuffer)
+      // (buffer(12)) and the LUT (fragment texture(9) / sampler(1)). Read only
+      // by the specialized surface pipeline when kHasScalarLUT is on; plain
+      // actors get a valid zero/white fallback binding.
+      if (surfaceStreamMask & this->Internals->kSurfaceFeatureScalarLUT)
       {
-        recordVBuf(this->Internals->ScalarCoordBuffer, 0, 12);
-      }
-      else if (this->Internals->ZeroScalarCoordBuffer)
-      {
-        recordVBuf(this->Internals->ZeroScalarCoordBuffer, 0, 12);
+        if (this->Internals->ScalarCoordBuffer)
+        {
+          recordVBuf(this->Internals->ScalarCoordBuffer, 0, 12);
+        }
+        else if (this->Internals->ZeroScalarCoordBuffer)
+        {
+          recordVBuf(this->Internals->ZeroScalarCoordBuffer, 0, 12);
+        }
       }
       {
         id<MTLTexture> lutTex = this->Internals->ScalarLUTTexture;

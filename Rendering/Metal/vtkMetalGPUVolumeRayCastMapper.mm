@@ -765,6 +765,13 @@ struct PerBlockData {
 
 static_assert(sizeof(PerBlockData) == 112,
   "PerBlockData must be 112 bytes to match Metal shader struct");
+static_assert(offsetof(PerBlockData, VolumeBoundsMin) == 0, "");
+static_assert(offsetof(PerBlockData, VolumeBoundsMax) == 16, "");
+static_assert(offsetof(PerBlockData, TextureBoundsMin) == 32, "");
+static_assert(offsetof(PerBlockData, TextureBoundsMax) == 48, "");
+static_assert(offsetof(PerBlockData, GradientStep) == 64, "");
+static_assert(offsetof(PerBlockData, MinMaxInfo) == 80, "");
+static_assert(offsetof(PerBlockData, SlabInfo) == 96, "");
 
 // Must match Metal GridTraversalUniforms struct
 struct GridTraversalUniforms {
@@ -775,6 +782,10 @@ struct GridTraversalUniforms {
 };
 static_assert(sizeof(GridTraversalUniforms) == 16,
   "GridTraversalUniforms must be 16 bytes to match Metal shader struct");
+static_assert(offsetof(GridTraversalUniforms, GridDimsX) == 0, "");
+static_assert(offsetof(GridTraversalUniforms, GridDimsY) == 4, "");
+static_assert(offsetof(GridTraversalUniforms, GridDimsZ) == 8, "");
+static_assert(offsetof(GridTraversalUniforms, _pad) == 12, "");
 
 // Must match Metal VolumeConvertUniforms struct (Phase 7: GPU data type conversion)
 struct VolumeConvertUniforms {
