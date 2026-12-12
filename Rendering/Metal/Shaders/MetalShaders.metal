@@ -255,6 +255,26 @@ struct FragmentOutputNoDepth {
   uint4 ids [[color(1)]];
 };
 
+// Blanking parity with the standard march: test the center plus the six axis
+// neighbors and use mode 1=cell (.y), 2=point (.x), 3=both.
+inline bool isBlanked(float3 pos, float3 halfStep, texture3d<float> tex, float mode) {
+  const float4 bCur = tex.sample(sNearest, pos, level(0));
+  const float4 bXP = tex.sample(sNearest, pos + float3(halfStep.x, 0.0, 0.0), level(0));
+  const float4 bXN = tex.sample(sNearest, pos - float3(halfStep.x, 0.0, 0.0), level(0));
+  const float4 bYP = tex.sample(sNearest, pos + float3(0.0, halfStep.y, 0.0), level(0));
+  const float4 bYN = tex.sample(sNearest, pos - float3(0.0, halfStep.y, 0.0), level(0));
+  const float4 bZP = tex.sample(sNearest, pos + float3(0.0, 0.0, halfStep.z), level(0));
+  const float4 bZN = tex.sample(sNearest, pos - float3(0.0, 0.0, halfStep.z), level(0));
+
+  const bool anyPoint = (bCur.x > 0.0 || bXP.x > 0.0 || bXN.x > 0.0 ||
+                         bYP.x > 0.0 || bYN.x > 0.0 || bZP.x > 0.0 || bZN.x > 0.0);
+  const bool anyCell  = (bCur.y > 0.0 || bXP.y > 0.0 || bXN.y > 0.0 ||
+                         bYP.y > 0.0 || bYN.y > 0.0 || bZP.y > 0.0 || bZN.y > 0.0);
+  if (mode == 1.0) return anyCell;
+  if (mode == 2.0) return anyPoint;
+  return anyCell || anyPoint;
+}
+
 // ---------------------------------------------------------------------------
 // Shared Shader Helper Functions
 // ---------------------------------------------------------------------------
@@ -4374,6 +4394,39 @@ struct MarchParams {
     bool   checkBounds;
 };
 
+// Lattice steps to the next fine-cell face along evalStep. The old
+// rayDir*stepSize form is only equivalent when evalStep is proportional to the
+// ray direction (identity volumeToTexture); rectilinear or non-identity
+// transforms need the actual per-sample advance.
+inline float3 stepsToCellEdge(float3 evalPoint, float3 evalStep, float3 dims) {
+  float3 cellCoord = clamp(evalPoint, float3(0.0), float3(1.0)) * dims;
+  float3 fr = fract(cellCoord);
+  float3 dist;
+  dist.x = evalStep.x > 0.0 ? (1.0 - fr.x) : fr.x;
+  dist.y = evalStep.y > 0.0 ? (1.0 - fr.y) : fr.y;
+  dist.z = evalStep.z > 0.0 ? (1.0 - fr.z) : fr.z;
+  dist = mix(dist, float3(1.0), float3(dist <= 1e-5));
+  float3 steps;
+  steps.x = abs(evalStep.x) > 1e-8 ? dist.x / (abs(evalStep.x) * dims.x) : 1e30;
+  steps.y = abs(evalStep.y) > 1e-8 ? dist.y / (abs(evalStep.y) * dims.y) : 1e30;
+  steps.z = abs(evalStep.z) > 1e-8 ? dist.z / (abs(evalStep.z) * dims.z) : 1e30;
+  return steps;
+}
+
+// Lattice steps to the next block face for a normalized lo/hi span.
+inline float3 stepsToBlockEdge(float3 pos, float3 evalStep, float3 loN, float3 hiN) {
+  float3 rem;
+  rem.x = evalStep.x > 0.0 ? (hiN.x - pos.x) : (pos.x - loN.x);
+  rem.y = evalStep.y > 0.0 ? (hiN.y - pos.y) : (pos.y - loN.y);
+  rem.z = evalStep.z > 0.0 ? (hiN.z - pos.z) : (pos.z - loN.z);
+  rem = max(rem, float3(0.0));
+  float3 steps;
+  steps.x = abs(evalStep.x) > 1e-8 ? rem.x / abs(evalStep.x) : 1e30;
+  steps.y = abs(evalStep.y) > 1e-8 ? rem.y / abs(evalStep.y) : 1e30;
+  steps.z = abs(evalStep.z) > 1e-8 ? rem.z / abs(evalStep.z) : 1e30;
+  return steps;
+}
+
 inline half4 marchVolumeUnified(
     MarchParams p,
     half3 initialColor, half initialOpacity, half4 slabFar,
@@ -4920,23 +4973,9 @@ inline half4 marchVolumeUnified(
           }
 
           if (curCellEmpty) {
-            float3 cellCoord = mmPos * mmDimF;
-            float3 fractCoord = fract(cellCoord);
-
-            float3 distToEdge;
-            distToEdge.x = p.rayDir.x > 0.0 ? (1.0 - fractCoord.x) : fractCoord.x;
-            distToEdge.y = p.rayDir.y > 0.0 ? (1.0 - fractCoord.y) : fractCoord.y;
-            distToEdge.z = p.rayDir.z > 0.0 ? (1.0 - fractCoord.z) : fractCoord.z;
-            distToEdge = mix(distToEdge, float3(1.0), float3(distToEdge <= 1e-5));
-
-            float3 tToEdge;
-            tToEdge.x = abs(p.rayDir.x) > 1e-5 ? distToEdge.x / (abs(p.rayDir.x) * mmDimF.x) : 1e30;
-            tToEdge.y = abs(p.rayDir.y) > 1e-5 ? distToEdge.y / (abs(p.rayDir.y) * mmDimF.y) : 1e30;
-            tToEdge.z = abs(p.rayDir.z) > 1e-5 ? distToEdge.z / (abs(p.rayDir.z) * mmDimF.z) : 1e30;
-
-            float exactSkip = min(min(tToEdge.x, tToEdge.y), tToEdge.z);
-            exactSkip += 1e-4;
-            float skipDist = ceil(exactSkip / p.stepSize) * p.stepSize;
+            float3 tToEdge = stepsToCellEdge(mmPos, evalStep, mmDimF);
+            float exactSkip = min(min(tToEdge.x, tToEdge.y), tToEdge.z) + 1e-4;
+            float skipDist = ceil(exactSkip) * p.stepSize;
             skipDist = max(p.stepSize, skipDist);
 
             currentPoint += p.rayDir * skipDist;
@@ -5427,18 +5466,7 @@ inline half4 marchVolumeUnified(
     if (mVal##_j <= 0.0f) skip##_j = true; \
   } \
   if (!skip##_j && fc_blanking) { \
-    float3 bPos##_j = rPosC##_j + blankHalfStep * (volumeUniforms.blankingMode > 1.5 ? 1.0f : 0.0f); \
-    float4 bCur##_j = blankingTexture.sample(sNearest, rPosC##_j, level(0)); \
-    float4 bNbr##_j = blankingTexture.sample(sNearest, bPos##_j, level(0)); \
-    bool blanked##_j; \
-    if (volumeUniforms.blankingMode < 1.5f) { \
-      blanked##_j = (bCur##_j.y > 0.0f || bNbr##_j.y > 0.0f); \
-    } else if (volumeUniforms.blankingMode < 2.5f) { \
-      blanked##_j = (bCur##_j.x > 0.0f || bNbr##_j.x > 0.0f); \
-    } else { \
-      blanked##_j = (bCur##_j.x > 0.0f || bNbr##_j.x > 0.0f || bCur##_j.y > 0.0f || bNbr##_j.y > 0.0f); \
-    } \
-    if (blanked##_j) skip##_j = true; \
+    if (isBlanked(rPosC##_j, blankHalfStep, blankingTexture, volumeUniforms.blankingMode)) skip##_j = true; \
   } \
   if (fc_independentComponents) { \
     if (!skip##_j) { \
@@ -5734,18 +5762,7 @@ inline half4 marchVolumeUnified(
     if (mVal <= 0.0f) skip = true; \
   } \
   if (!skip && fc_blanking) { \
-    float3 bPos = rPosC + blankHalfStep * (volumeUniforms.blankingMode > 1.5 ? 1.0f : 0.0f); \
-    float4 bCur = blankingTexture.sample(sNearest, rPosC, level(0)); \
-    float4 bNbr = blankingTexture.sample(sNearest, bPos, level(0)); \
-    bool blanked; \
-    if (volumeUniforms.blankingMode < 1.5f) { \
-      blanked = (bCur.y > 0.0f || bNbr.y > 0.0f); \
-    } else if (volumeUniforms.blankingMode < 2.5f) { \
-      blanked = (bCur.x > 0.0f || bNbr.x > 0.0f); \
-    } else { \
-      blanked = (bCur.x > 0.0f || bNbr.x > 0.0f || bCur.y > 0.0f || bNbr.y > 0.0f); \
-    } \
-    if (blanked) skip = true; \
+    if (isBlanked(rPosC, blankHalfStep, blankingTexture, volumeUniforms.blankingMode)) skip = true; \
   } \
   if (fc_independentComponents) { \
     if (!skip) { \
@@ -6227,17 +6244,9 @@ inline half4 marchVolumeUnified(
               const int3 wLo = wb * bsI;
               const float3 wLoN = float3(wLo) * invMMDimF9;
               const float3 wHiN = float3(min(wLo + bsI, int3(mmDimF))) * invMMDimF9;
-              float3 wRem;
-              wRem.x = p.rayDir.x > 0.0 ? (wHiN.x - wp.x) : (wp.x - wLoN.x);
-              wRem.y = p.rayDir.y > 0.0 ? (wHiN.y - wp.y) : (wp.y - wLoN.y);
-              wRem.z = p.rayDir.z > 0.0 ? (wHiN.z - wp.z) : (wp.z - wLoN.z);
-              wRem = max(wRem, float3(0.0f));
-              float3 wT;
-              wT.x = abs(p.rayDir.x) > 1e-5 ? wRem.x / abs(p.rayDir.x) : 1e30;
-              wT.y = abs(p.rayDir.y) > 1e-5 ? wRem.y / abs(p.rayDir.y) : 1e30;
-              wT.z = abs(p.rayDir.z) > 1e-5 ? wRem.z / abs(p.rayDir.z) : 1e30;
+              float3 wT = stepsToBlockEdge(wp, evalStep, wLoN, wHiN);
               float wSkip = min(min(wT.x, wT.y), wT.z) + 1e-4;
-              myLeap = max(1, (int)ceil(wSkip / p.stepSize));
+              myLeap = max(1, (int)ceil(wSkip));
             }
             const int warpLeap = simd_min(myLeap);
             // §37.19 refinement: acting on tiny mins makes the warp crawl
@@ -6307,17 +6316,9 @@ inline half4 marchVolumeUnified(
                   int3 sbLo = mv9Sb * 64;
                   float3 loN = float3(sbLo) * invMMDimF9;
                   float3 hiN = float3(min(sbLo + 64, int3(mmDimF))) * invMMDimF9;
-                  float3 rem;
-                  rem.x = p.rayDir.x > 0.0 ? (hiN.x - mmPos.x) : (mmPos.x - loN.x);
-                  rem.y = p.rayDir.y > 0.0 ? (hiN.y - mmPos.y) : (mmPos.y - loN.y);
-                  rem.z = p.rayDir.z > 0.0 ? (hiN.z - mmPos.z) : (mmPos.z - loN.z);
-                  rem = max(rem, float3(0.0f));
-                  float3 tToFace;
-                  tToFace.x = abs(p.rayDir.x) > 1e-5 ? rem.x / abs(p.rayDir.x) : 1e30;
-                  tToFace.y = abs(p.rayDir.y) > 1e-5 ? rem.y / abs(p.rayDir.y) : 1e30;
-                  tToFace.z = abs(p.rayDir.z) > 1e-5 ? rem.z / abs(p.rayDir.z) : 1e30;
+                  float3 tToFace = stepsToBlockEdge(mmPos, evalStep, loN, hiN);
                   float exactSkip = min(min(tToFace.x, tToFace.y), tToFace.z) + 1e-4;
-                  int leapSteps = (int)ceil(exactSkip / p.stepSize);
+                  int leapSteps = (int)ceil(exactSkip);
                   if (leapSteps < 1) leapSteps = 1;
                   w += leapSteps;
                   continue;
@@ -6330,17 +6331,9 @@ inline half4 marchVolumeUnified(
                 int3 blkLo = mv9Blk * bsI;
                 float3 loN = float3(blkLo) * invMMDimF9;
                 float3 hiN = float3(min(blkLo + bsI, int3(mmDimF))) * invMMDimF9;
-                float3 rem;
-                rem.x = p.rayDir.x > 0.0 ? (hiN.x - mmPos.x) : (mmPos.x - loN.x);
-                rem.y = p.rayDir.y > 0.0 ? (hiN.y - mmPos.y) : (mmPos.y - loN.y);
-                rem.z = p.rayDir.z > 0.0 ? (hiN.z - mmPos.z) : (mmPos.z - loN.z);
-                rem = max(rem, float3(0.0f));
-                float3 tToFace;
-                tToFace.x = abs(p.rayDir.x) > 1e-5 ? rem.x / abs(p.rayDir.x) : 1e30;
-                tToFace.y = abs(p.rayDir.y) > 1e-5 ? rem.y / abs(p.rayDir.y) : 1e30;
-                tToFace.z = abs(p.rayDir.z) > 1e-5 ? rem.z / abs(p.rayDir.z) : 1e30;
+                float3 tToFace = stepsToBlockEdge(mmPos, evalStep, loN, hiN);
                 float exactSkip = min(min(tToFace.x, tToFace.y), tToFace.z) + 1e-4;
-                int leapSteps = (int)ceil(exactSkip / p.stepSize);
+                int leapSteps = (int)ceil(exactSkip);
                 if (leapSteps < 1) leapSteps = 1;
                 w += leapSteps;
                 continue;
@@ -6363,18 +6356,9 @@ inline half4 marchVolumeUnified(
             // byte-identical to running this walk.
             if (volumeUniforms.mmBlocksOnly > 0.5f) { break; }
             if (minMaxTexture.sample(sNearest, mmPos, level(0)).r <= 0.5) break;
-            float3 fractCoord = fract(cellCoord);
-            float3 distToEdge;
-            distToEdge.x = p.rayDir.x > 0.0 ? (1.0 - fractCoord.x) : fractCoord.x;
-            distToEdge.y = p.rayDir.y > 0.0 ? (1.0 - fractCoord.y) : fractCoord.y;
-            distToEdge.z = p.rayDir.z > 0.0 ? (1.0 - fractCoord.z) : fractCoord.z;
-            distToEdge = mix(distToEdge, float3(1.0), float3(distToEdge <= 1e-5));
-            float3 tToEdge;
-            tToEdge.x = abs(p.rayDir.x) > 1e-5 ? distToEdge.x / (abs(p.rayDir.x) * mmDimF.x) : 1e30;
-            tToEdge.y = abs(p.rayDir.y) > 1e-5 ? distToEdge.y / (abs(p.rayDir.y) * mmDimF.y) : 1e30;
-            tToEdge.z = abs(p.rayDir.z) > 1e-5 ? distToEdge.z / (abs(p.rayDir.z) * mmDimF.z) : 1e30;
+            float3 tToEdge = stepsToCellEdge(mmPos, evalStep, mmDimF);
             float exactSkip = min(min(tToEdge.x, tToEdge.y), tToEdge.z) + 1e-4;
-            int cellSteps = (int)ceil(exactSkip / p.stepSize);
+            int cellSteps = (int)ceil(exactSkip);
             if (cellSteps < 1) cellSteps = 1;
             w += cellSteps;
           }
@@ -6863,20 +6847,9 @@ inline half4 marchVolumeUnified(
             curCellEmpty = minMaxTexture.sample(sNearest, mmPos, level(0)).r > 0.5; \
           } \
           if (curCellEmpty) { \
-            float3 cellCoord = mmPos * mmDimF; \
-            float3 fractCoord = fract(cellCoord); \
-            float3 distToEdge; \
-            distToEdge.x = p.rayDir.x > 0.0 ? (1.0 - fractCoord.x) : fractCoord.x; \
-            distToEdge.y = p.rayDir.y > 0.0 ? (1.0 - fractCoord.y) : fractCoord.y; \
-            distToEdge.z = p.rayDir.z > 0.0 ? (1.0 - fractCoord.z) : fractCoord.z; \
-            distToEdge = mix(distToEdge, float3(1.0), float3(distToEdge <= 1e-5)); \
-            float3 tToEdge; \
-            tToEdge.x = abs(p.rayDir.x) > 1e-5 ? distToEdge.x / (abs(p.rayDir.x) * mmDimF.x) : 1e30; \
-            tToEdge.y = abs(p.rayDir.y) > 1e-5 ? distToEdge.y / (abs(p.rayDir.y) * mmDimF.y) : 1e30; \
-            tToEdge.z = abs(p.rayDir.z) > 1e-5 ? distToEdge.z / (abs(p.rayDir.z) * mmDimF.z) : 1e30; \
-            float exactSkip = min(min(tToEdge.x, tToEdge.y), tToEdge.z); \
-            exactSkip += 1e-4; \
-            float skipDist = ceil(exactSkip / p.stepSize) * p.stepSize; \
+            float3 tToEdge = stepsToCellEdge(mmPos, evalStep, mmDimF); \
+            float exactSkip = min(min(tToEdge.x, tToEdge.y), tToEdge.z) + 1e-4; \
+            float skipDist = ceil(exactSkip) * p.stepSize; \
             skipDist = max(p.stepSize, skipDist); \
             currentPoint += p.rayDir * skipDist; \
             currentT += skipDist; \
@@ -7123,19 +7096,7 @@ inline half4 marchVolumeUnified(
         // BLOCK when the summary says every cell in it is empty. Both landings
         // stay on the step lattice and stop at the same first-solid sample.
         float3 skipDims = mmDimF;
-        float3 cellCoord = mmPos * skipDims;
-        float3 fractCoord = fract(cellCoord);
-
-        float3 distToEdge;
-        distToEdge.x = p.rayDir.x > 0.0 ? (1.0 - fractCoord.x) : fractCoord.x;
-        distToEdge.y = p.rayDir.y > 0.0 ? (1.0 - fractCoord.y) : fractCoord.y;
-        distToEdge.z = p.rayDir.z > 0.0 ? (1.0 - fractCoord.z) : fractCoord.z;
-        distToEdge = mix(distToEdge, float3(1.0), float3(distToEdge <= 1e-5));
-
-        float3 tToEdge;
-        tToEdge.x = abs(p.rayDir.x) > 1e-5 ? distToEdge.x / (abs(p.rayDir.x) * skipDims.x) : 1e30;
-        tToEdge.y = abs(p.rayDir.y) > 1e-5 ? distToEdge.y / (abs(p.rayDir.y) * skipDims.y) : 1e30;
-        tToEdge.z = abs(p.rayDir.z) > 1e-5 ? distToEdge.z / (abs(p.rayDir.z) * skipDims.z) : 1e30;
+        float3 tToEdge = stepsToCellEdge(mmPos, evalStep, skipDims);
 
         if (useMinMaxBlocks && curBlockEmpty) {
           // Block leap: target the block boundary at its TRUE normalized
@@ -7147,19 +7108,11 @@ inline half4 marchVolumeUnified(
           int3 blkLo = curBlock * bsU;
           float3 loN = float3(blkLo) / mmDimF;
           float3 hiN = float3(min(blkLo + bsU, int3(mmDimF))) / mmDimF;
-          float3 rem;
-          rem.x = p.rayDir.x > 0.0 ? (hiN.x - mmPos.x) : (mmPos.x - loN.x);
-          rem.y = p.rayDir.y > 0.0 ? (hiN.y - mmPos.y) : (mmPos.y - loN.y);
-          rem.z = p.rayDir.z > 0.0 ? (hiN.z - mmPos.z) : (mmPos.z - loN.z);
-          rem = max(rem, float3(0.0));
-          tToEdge.x = abs(p.rayDir.x) > 1e-5 ? rem.x / abs(p.rayDir.x) : 1e30;
-          tToEdge.y = abs(p.rayDir.y) > 1e-5 ? rem.y / abs(p.rayDir.y) : 1e30;
-          tToEdge.z = abs(p.rayDir.z) > 1e-5 ? rem.z / abs(p.rayDir.z) : 1e30;
+          tToEdge = stepsToBlockEdge(mmPos, evalStep, loN, hiN);
         }
 
-        float exactSkip = min(min(tToEdge.x, tToEdge.y), tToEdge.z);
-        exactSkip += 1e-4;
-        float skipDist = ceil(exactSkip / p.stepSize) * p.stepSize;
+        float exactSkip = min(min(tToEdge.x, tToEdge.y), tToEdge.z) + 1e-4;
+        float skipDist = ceil(exactSkip) * p.stepSize;
         skipDist = max(p.stepSize, skipDist);
         mmSkipped += max(1, (int)(skipDist / p.stepSize + 0.5f));
 
@@ -9082,7 +9035,6 @@ kernel void volume_segment_build(
     const float3 ep = A.xyz;   // evalPoint at step 0 ([0,1] cube space)
     const float3 es = B.xyz;   // evalStep (cube-space advance per sample)
     const float ss = B.w;      // p.stepSize
-    const float3 rd = C.xyz;   // p.rayDir (normalized volume space)
     const float3 mmDimF = mmInfo.yzw;
     // §38.17 stage 2: block-level leaps (buildFlags bit1) — same decisions as
     // the marcher preamble's block walk: on entering a block, probe it once;
@@ -9118,17 +9070,9 @@ kernel void volume_segment_build(
             // state==1 math), recording the skipped span.
             const float3 loN = float3(curBlk * bsI) / mmDimF;
             const float3 hiN = min(float3((curBlk + 1) * bsI), mmDimF) / mmDimF;
-            float3 rem;
-            rem.x = rd.x > 0.0 ? (hiN.x - mp.x) : (mp.x - loN.x);
-            rem.y = rd.y > 0.0 ? (hiN.y - mp.y) : (mp.y - loN.y);
-            rem.z = rd.z > 0.0 ? (hiN.z - mp.z) : (mp.z - loN.z);
-            rem = max(rem, float3(0.0f));
-            float3 tToFace;
-            tToFace.x = abs(rd.x) > 1e-5 ? rem.x / abs(rd.x) : 1e30;
-            tToFace.y = abs(rd.y) > 1e-5 ? rem.y / abs(rd.y) : 1e30;
-            tToFace.z = abs(rd.z) > 1e-5 ? rem.z / abs(rd.z) : 1e30;
+            float3 tToFace = stepsToBlockEdge(mp, es, loN, hiN);
             float exactSkip = min(min(tToFace.x, tToFace.y), tToFace.z) + 1e-4;
-            int leapSteps = (int)ceil(exactSkip / ss);
+            int leapSteps = (int)ceil(exactSkip);
             if (leapSteps < 1) leapSteps = 1;
             if (cnt < maxGaps)
             {
@@ -9165,19 +9109,9 @@ kernel void volume_segment_build(
         {
           float3 m2 = clamp(ep + es * (float)w, float3(0.0), float3(1.0));
           if (minMaxTexture.sample(sNearest, m2, level(0)).r <= 0.5f) break;
-          float3 cc = m2 * mmDimF;
-          float3 frc = fract(cc);
-          float3 distToEdge;
-          distToEdge.x = rd.x > 0.0 ? (1.0 - frc.x) : frc.x;
-          distToEdge.y = rd.y > 0.0 ? (1.0 - frc.y) : frc.y;
-          distToEdge.z = rd.z > 0.0 ? (1.0 - frc.z) : frc.z;
-          distToEdge = mix(distToEdge, float3(1.0), float3(distToEdge <= 1e-5));
-          float3 tToEdge;
-          tToEdge.x = abs(rd.x) > 1e-5 ? distToEdge.x / (abs(rd.x) * mmDimF.x) : 1e30;
-          tToEdge.y = abs(rd.y) > 1e-5 ? distToEdge.y / (abs(rd.y) * mmDimF.y) : 1e30;
-          tToEdge.z = abs(rd.z) > 1e-5 ? distToEdge.z / (abs(rd.z) * mmDimF.z) : 1e30;
+          float3 tToEdge = stepsToCellEdge(m2, es, mmDimF);
           float exactSkip = min(min(tToEdge.x, tToEdge.y), tToEdge.z) + 1e-4;
-          int cellSteps = (int)ceil(exactSkip / ss);
+          int cellSteps = (int)ceil(exactSkip);
           if (cellSteps < 1) cellSteps = 1;
           w += cellSteps;
         }
@@ -9214,19 +9148,9 @@ kernel void volume_segment_build(
       {
         // Solid terrain: one probe per crossed cell (lattice is constant per
         // cell), jumping to the next cell face with the same boundary solve.
-        float3 cc = mp * mmDimF;
-        float3 frc = fract(cc);
-        float3 distToEdge;
-        distToEdge.x = rd.x > 0.0 ? (1.0 - frc.x) : frc.x;
-        distToEdge.y = rd.y > 0.0 ? (1.0 - frc.y) : frc.y;
-        distToEdge.z = rd.z > 0.0 ? (1.0 - frc.z) : frc.z;
-        distToEdge = mix(distToEdge, float3(1.0), float3(distToEdge <= 1e-5));
-        float3 tToEdge;
-        tToEdge.x = abs(rd.x) > 1e-5 ? distToEdge.x / (abs(rd.x) * mmDimF.x) : 1e30;
-        tToEdge.y = abs(rd.y) > 1e-5 ? distToEdge.y / (abs(rd.y) * mmDimF.y) : 1e30;
-        tToEdge.z = abs(rd.z) > 1e-5 ? distToEdge.z / (abs(rd.z) * mmDimF.z) : 1e30;
+        float3 tToEdge = stepsToCellEdge(mp, es, mmDimF);
         float exactSkip = min(min(tToEdge.x, tToEdge.y), tToEdge.z) + 1e-4;
-        int adv = (int)ceil(exactSkip / ss);
+        int adv = (int)ceil(exactSkip);
         w += max(1, adv);
       }
     }
