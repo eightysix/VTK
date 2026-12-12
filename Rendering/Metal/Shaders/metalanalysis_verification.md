@@ -331,8 +331,11 @@ step is applied: `MV9_COMPOSITE` and `MV9_COMPOSITE_LOOP` now share one
 block-scoped `MV9_SAMPLE(_idx, _scalar)` body (unrolled rungs paste it; the
 shaded 8/16 rungs call it from the rolled loop). The scalar (non-independent)
 resolve and composite stages are now `resolveSample`/`compositeSample`
-helpers used by `MV9_SAMPLE`; the independent-components branch and the
-remaining drivers are still separate.
+helpers used by `MV9_SAMPLE`, the DOEXIT driver, and the baseline
+non-independent driver; the independent-components branch and the variant-8
+batch drivers are still separate. `compositeSample` takes the baseline's
+suppression flag, and `resolveSample` distinguishes baseline RTT timing
+(before gradient opacity) from MV9/DOEXIT timing (after).
 
 ---
 
@@ -425,8 +428,9 @@ Applied in this branch:
   (dead `fc_quadGrad`/`PeelUniforms`/unused fragment bindings removed; lean
   surface pipelines now skip the color/UV/cell-ID/scalar-coordinate vertex
   streams they compile out; `MV9_COMPOSITE` and `MV9_COMPOSITE_LOOP` now share
-  one `MV9_SAMPLE` body, and its scalar resolve/composite stages are shared
-  `resolveSample`/`compositeSample` helpers).
+  one `MV9_SAMPLE` body; its scalar resolve/composite stages are shared
+  `resolveSample`/`compositeSample` helpers, now also used by DOEXIT and the
+  baseline non-independent path).
 
 Items marked **GL parity** were intentionally left matching
 `vtkOpenGLPolyDataMapper` / `vtkVolumeShaderComposer`.
