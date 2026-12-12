@@ -596,8 +596,9 @@ Items marked **GL parity** were intentionally left matching
 Applied after the §5 disposition:
 
 - §5.1 P0 crash: `marchVolumeUnified` now gates `fc_segHop` on
-  `segIndexMap != nullptr && segPool != nullptr` (the host enables the flag
-  globally; `marchSegment`/`fragment_volume_rtt_main` bind no pool).
+  `segIndexMap != nullptr && segPool != nullptr`. The host sets `fc_segHop`
+  when the `VTK_METAL_TEST_MM_SEG` pre-pass is active, while
+  `marchSegment`/`fragment_volume_rtt_main` always pass null pool pointers.
 - §5.1 baseline independent-component gradients: `compGradReady` is reset per
   sample so later opaque steps no longer reuse the first sample's gradient.
 - §5.1 `DisablePrefetch` probe separation: the slice-dump probe moved to a new
@@ -624,6 +625,10 @@ Applied after the §5 disposition:
 Verification: shader compiles under `xcrun -sdk macosx metal -std=metal3.0`
 (only the pre-existing `currentT`/`useMinMax` warnings); `--tests` build and
 the core (175/175), volume (97/97), and module (16/16) Metal suites all pass.
+The same-machine `run_macos_metal_bench.sh --compare` standard profile also
+passes all 12 cases with no Metal or M/GL change beyond the 10% noise gate.
+The bench exercises the default composite path, not the env-gated
+variant-8/MM_SEG/RTT/grid-traversal paths touched here.
 
 Still open from §5.1: variant 6/7 abort/rectilinear repair and variant 9
 per-tap CTP exit checks (both need targeted coverage before changing).
