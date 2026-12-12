@@ -109,7 +109,8 @@ struct VolumeMapperUniforms
   float ProbeZ;                     // 528  debug: VTK_METAL_TEST_PROBE_Z
   float MinMaxProbe;                // 532  debug: MM_PROBE walk counters
   float JitterQuantLevels;          // 536  active: VTK_METAL_TEST_JQUANT
-  float _padCropFlags[25];          // 540..639
+  float ProbeEnabled;               // 540  debug: VTK_METAL_TEST_PROBE slice dump
+  float _padCropFlags[24];          // 544..639
   float UseCropping;                // 640
   float UseClipping;                // 644
   float NumClippingPlanes;          // 648
@@ -298,7 +299,8 @@ static_assert(offsetof(VolumeMapperUniforms, DisablePrefetch) == 524, "");
 static_assert(offsetof(VolumeMapperUniforms, ProbeZ) == 528, "");
 static_assert(offsetof(VolumeMapperUniforms, MinMaxProbe) == 532, "");
 static_assert(offsetof(VolumeMapperUniforms, JitterQuantLevels) == 536, "");
-static_assert(offsetof(VolumeMapperUniforms, _padCropFlags) == 540, "");
+static_assert(offsetof(VolumeMapperUniforms, ProbeEnabled) == 540, "");
+static_assert(offsetof(VolumeMapperUniforms, _padCropFlags) == 544, "");
 static_assert(offsetof(VolumeMapperUniforms, UseClipping) == 644, "");
 static_assert(offsetof(VolumeMapperUniforms, NumClippingPlanes) == 648, "");
 static_assert(offsetof(VolumeMapperUniforms, ClippingPlane0Origin) == 672, "");
@@ -9195,6 +9197,11 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
 
   // TEMP probe z (ProbeZ, VTK_METAL_TEST_PROBE_Z).
   // VTK_METAL_TEST_PROBE_RAW=1 negates the value -> raw texture-plane probe.
+  // ProbeEnabled is a dedicated toggle so NOPREFETCH only affects prefetch
+  // pacing and no longer hijacks the fragment into the slice-dump probe.
+  if (getenv("VTK_METAL_TEST_PROBE") || getenv("VTK_METAL_TEST_PROBE_Z") ||
+      getenv("VTK_METAL_TEST_PROBE_RAW"))
+    uniforms.ProbeEnabled = 1.0f;
   if (const char* pzv = getenv("VTK_METAL_TEST_PROBE_Z"))
   {
     uniforms.ProbeZ = static_cast<float>(std::atof(pzv));

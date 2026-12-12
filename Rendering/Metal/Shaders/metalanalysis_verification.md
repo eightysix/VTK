@@ -582,15 +582,51 @@ Items marked **GL parity** were intentionally left matching
   `resolveSample`/`compositeSample`; the independent-components path and the
   lean variant-8 fast path remain separate. The confirmed-but-unreachable
   duplicate `else if` in the composite body is still present.
-- §5.1 second-audit items not yet applied: `segIndexMap` null guard, baseline
-  `compGradReady` reset, `DisablePrefetch` probe separation, `mmWarpMin`
-  gating, variant-8 lean feature guard, variant 6/7 abort/rectilinear repair,
-  variant 9 per-tap CTP checks, and the math/edge guards listed there.
+- §5.1 second-audit items still open: variant 6/7 abort/rectilinear repair and
+  variant 9 per-tap CTP exit checks. See the session status below for the items
+  applied after this section was first written.
 - §5.1 performance/hygiene items: `constant` vs `const device` geometry
   bindings, point/line depth-output reduction, remaining per-vertex matrix
   multiplies, normalized min-max sampling, divergent `simd_min`, debug-path
   gating, duplicated blanking, DOEXIT dead branches, and unused vertex
   `clipPlanes` bindings.
+
+## Follow-up Session Status (2026-12-12)
+
+Applied after the §5 disposition:
+
+- §5.1 P0 crash: `marchVolumeUnified` now gates `fc_segHop` on
+  `segIndexMap != nullptr && segPool != nullptr` (the host enables the flag
+  globally; `marchSegment`/`fragment_volume_rtt_main` bind no pool).
+- §5.1 baseline independent-component gradients: `compGradReady` is reset per
+  sample so later opaque steps no longer reuse the first sample's gradient.
+- §5.1 `DisablePrefetch` probe separation: the slice-dump probe moved to a new
+  offset-preserving `ProbeEnabled` field (`_padCropFlags` shrunk 25→24,
+  `static_assert` at 540); `VTK_METAL_TEST_PROBE`/`PROBE_Z`/`PROBE_RAW` set it,
+  and `DisablePrefetch` again means only prefetch pacing.
+- §5.1 `mmWarpMin` gated on `useMinMaxBlocks` so it never samples an inactive
+  block texture.
+- §5.1 variant-8 lean path guard completed: restricted to `fc_blendMode == 0`
+  and excludes crop, mask, blanking, rectilinear, 2D TF, independent
+  components, and dependent RGBA/LA (matching the DOEXIT guard).
+- §5.1 low-risk math/edge guards: `applySurfaceEdges` zero-length edge/normal
+  fallbacks; shaped-point sphere `sqrt(max(1-d*d,0))` and perspective depth
+  denominator guard; `computePhongLighting` zero `viewDir` and attenuation
+  denominator guards; segment builder falls back to composite-all when
+  `steps > 0xFFFF` (16-bit gap packing); grid-traversal IGN jitter drops the
+  extra half-pixel so it matches the blue-noise phase; RTT now applies
+  `JitterScale` and the camera-inside anchor clamp like the main path.
+- Intentionally left: OIT resolve `max(reveal, 0.01)` (byte-identical to
+  `vtkOrderIndependentTranslucentPassFinalFS.glsl`), `fragment_peel` `1e-7`
+  epsilon (RG32Float attachments), and unnormalized miter offsets (changing
+  the math would alter join geometry).
+
+Verification: shader compiles under `xcrun -sdk macosx metal -std=metal3.0`
+(only the pre-existing `currentT`/`useMinMax` warnings); `--tests` build and
+the core (175/175), volume (97/97), and module (16/16) Metal suites all pass.
+
+Still open from §5.1: variant 6/7 abort/rectilinear repair and variant 9
+per-tap CTP exit checks (both need targeted coverage before changing).
 
 ## Test-Coverage Gaps
 

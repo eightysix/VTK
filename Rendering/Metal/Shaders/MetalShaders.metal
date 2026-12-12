@@ -319,7 +319,9 @@ inline void computePhongLighting(
     constant LightUniforms& lights,
     thread float3& totalDiffuse, thread float3& totalSpecular) {
   
-  float3 viewDir = normalize(-viewPos);
+  float3 vdir = -viewPos;
+  float vlen = length(vdir);
+  float3 viewDir = vlen > 1e-8 ? vdir / vlen : float3(0.0, 0.0, 1.0);
   
   #pragma unroll
   for (int i = 0; i < lightLoopBound; ++i)
@@ -343,7 +345,9 @@ inline void computePhongLighting(
       toLight = L.position.xyz - viewPos;
       float dist = length(toLight);
       toLight = dist > 0.00001 ? toLight / dist : float3(0,0,1);
-      attenuation = 1.0 / (L.attenuation.x + L.attenuation.y * dist + L.attenuation.z * dist * dist);
+      float attenDenom = L.attenuation.x + L.attenuation.y * dist +
+                         L.attenuation.z * dist * dist;
+      attenuation = 1.0 / max(attenDenom, 1e-6);
       
       if (lightType == 3) { // Spot specifics
         float spotCos = dot(-toLight, L.direction.xyz);
@@ -478,7 +482,9 @@ inline void applySurfaceEdges(thread float3& N,
   // GL GS: edgeEqn[i] = (n.x, n.y, 0, -dot(p[i], n)), n = ccw * (-dy, dx)/len.
   float4 eq[3];
   for (int i = 0; i < 3; ++i) {
-    float2 e = normalize(p[(i + 1) % 3] - p[i]);
+    float2 dEdge = p[(i + 1) % 3] - p[i];
+    float dLen = length(dEdge);
+    float2 e = dLen > 1e-8 ? dEdge / dLen : float2(0.0);
     float2 n = ccw * float2(-e.y, e.x);
     eq[i] = float4(n.x, n.y, 0.0, -dot(p[i], n));
   }
@@ -501,7 +507,9 @@ inline void applySurfaceEdges(thread float3& N,
   // nearest-edge screen normal (GL cedge.xy)
   float2 n2 = (ed[0] <= ed[1] && ed[0] <= ed[2]) ? eq[0].xy
              : ((ed[1] <= ed[2]) ? eq[1].xy : eq[2].xy);
-  float3 tnorm = normalize(cross(N, cross(float3(n2, 0.0), N)));
+  float3 tcross = cross(N, cross(float3(n2, 0.0), N));
+  float tcrossLen = length(tcross);
+  float3 tnorm = tcrossLen > 1e-8 ? tcross / tcrossLen : N;
 
   float cdist = min(ed[0], ed[1]);
   float rdist = 2.0 * min(cdist, ed[2]) / lw;
@@ -521,7 +529,9 @@ inline void applySurfaceEdges(thread float3& N,
     float A = tnorm.z;
     rdist = 0.5 * rdist + 0.5 * (rdist + A) / (1.0 + abs(A));
     float lenZ = clamp(sqrt(max(1.0 - rdist * rdist, 0.0)), 0.0, 1.0);
-    float3 tubeN = normalize(rdist * tnorm + N * lenZ);
+    float3 tdir = rdist * tnorm + N * lenZ;
+    float tdirLen = length(tdir);
+    float3 tubeN = tdirLen > 1e-8 ? tdir / tdirLen : N;
     N = mix(N, tubeN, emix);
   } else {
     // flat branch (RenderLinesAsTubes off): GL mixes toward the FULL edge
@@ -1326,7 +1336,9 @@ fragment FragmentOutput fragment_point_shaped_main(
 
   float3 N;
   if (drawSpheres && d <= 1.0) {
-    N = float3(in.p_coord, sqrt(1.0 - d * d));
+    // Clamp the radicand: rounding can make 1-d*d slightly negative at the
+    // sphere rim, which would produce NaN in sqrt.
+    N = float3(in.p_coord, sqrt(max(1.0 - d * d, 0.0)));
 
     float pointSize = clamp(scene.pointSize, 1.0, 100000.0);
     float r = pointSize / (scene.viewport.z * scene.projectionMatrix[0][0]);
@@ -1335,7 +1347,11 @@ fragment FragmentOutput fragment_point_shaped_main(
       out.depth = in.position.z + N.z * r * scene.projectionMatrix[2][2];
     } else {
       float s = -scene.projectionMatrix[2][2];
-      out.depth = (s - in.position.z) / (N.z * r - 1.0) + s;
+      // Guard the perspective sphere depth denominator against a zero crossing
+      // when N.z*r ~= 1 (large point sizes near the disc center).
+      float denom = N.z * r - 1.0;
+      denom = (abs(denom) < 1e-6) ? (denom < 0.0 ? -1e-6 : 1e-6) : denom;
+      out.depth = (s - in.position.z) / denom + s;
     }
   } else {
     N = normalize(in.viewNormal);
@@ -2926,7 +2942,8 @@ struct VolumeMapperUniforms {
   float ProbeZ;                // debug: VTK_METAL_TEST_PROBE_Z
   float MinMaxProbe;           // debug: MM_PROBE walk counters
   float JitterQuantLevels;     // active: VTK_METAL_TEST_JQUANT midpoint levels
-  float _padCropFlags[25];     // 540..639
+  float ProbeEnabled;          // debug: VTK_METAL_TEST_PROBE slice-dump toggle
+  float _padCropFlags[24];     // 544..639
   float useCropping;
   float useClipping;
   float numClippingPlanes;
@@ -5374,7 +5391,13 @@ inline half4 marchVolumeUnified(
       int segIdx = 0;
       int gS = 0;
       int gE = 0;
-      if (useMinMax && fc_segHop && !fc_slabMode)
+      // segIndexMap/segPool are nullptr on entry points that do not bind the
+      // segment-pool buffers (marchSegment, fragment_volume_rtt_main). The
+      // host sets fc_segHop globally, so guard the actual pointers here rather
+      // than assuming every caller supplies them (P0 null-deref).
+      const bool useSegHop = useMinMax && fc_segHop && !fc_slabMode &&
+          segIndexMap != nullptr && segPool != nullptr;
+      if (useSegHop)
       {
         segRecOff = segIndexMap[0];
         if (segRecOff != 0xFFFFFFFFu)
@@ -5405,7 +5428,7 @@ inline half4 marchVolumeUnified(
         } else {
           seenInBounds = true;
         }
-        if (useMinMax && fc_segHop && !fc_slabMode)
+        if (useSegHop)
         {
           // §35.14 consume: integer tests against the precomputed gap list
           // replace the per-batch preamble walk entirely. At most one hop per
@@ -5490,7 +5513,7 @@ inline half4 marchVolumeUnified(
           }
           else
           {
-          if (volumeUniforms.mmWarpMin > 0.5f && bsI > 0 && fc_fragBatch!=1)
+          if (useMinMaxBlocks && volumeUniforms.mmWarpMin > 0.5f && bsI > 0 && fc_fragBatch!=1)
           {
             const float3 wp = clamp(evalPoint, float3(0.0), float3(1.0));
             const int3 wb = min(int3(wp * mmDimF) / bsI, int3(mmBlkDimF) - 1);
@@ -5950,8 +5973,11 @@ inline half4 marchVolumeUnified(
 #undef MV9_SAMPLE
 #undef MV9_ADVANCE
     }
-    else if (fc_marchVariant == 8 && !fc_minmax && !fc_shading && !fc_gradientOpacity &&
-        !fc_renderToTexture)
+    else if (fc_marchVariant == 8 && fc_blendMode == 0 &&
+        !fc_minmax && !fc_shading && !fc_gradientOpacity &&
+        !fc_renderToTexture && !doCropping && !doMask && !doBlanking &&
+        !doRectilinear && !doTransfer2D && !useIndependentPath &&
+        !fc_dependentRGBA && !fc_dependentLA)
     {
       // fc_marchVariant 8: harness-style scheduling (minimal_gap/metal_gap.m
       // BuildUnrollBody, PERFORMANCE_INVESTIGATION.md sections 16.3/17). The probe
@@ -6476,6 +6502,11 @@ inline half4 marchVolumeUnified(
 
     // Per-component transfer-function results (independent path only).
     half4 compColor[4] = {half4(0.0h), half4(0.0h), half4(0.0h), half4(0.0h)};
+    // Reset the lazily-computed per-component gradient cache each sample. The
+    // buffer is declared outside the march for register reuse; without this
+    // reset the baseline independent-components path reuses the first opaque
+    // sample's gradient for every later step. (MV9 uses a per-sample local.)
+    compGradReady = false;
 
     // MIP/MinIP only track the scalar extremum; the transfer function is
     // re-sampled once at the end (matching OpenGL, whose MIP/MinIP path never
@@ -6997,15 +7028,15 @@ fragment VolumeFragmentOut fragment_volume_main(
     texture2d<float> slabFeedbackTexture [[texture(15)]]) {
 
   VolumeFragmentOut output;
-  // TEMP PROBE (VTK_METAL_TEST_NOPREFETCH doubles as probe toggle when
-  // combined with VTK_METAL_TEST_RG8): render sampleVolumeScalar at fixed
-  // z=0.5 over screen UV to validate the volume path decoupled from the
-  // march. Investigation-only.
-  if (volumeUniforms.DisablePrefetch > 0.5f)
+  // TEMP PROBE (ProbeEnabled, VTK_METAL_TEST_PROBE / PROBE_Z): render
+  // sampleVolumeScalar at fixed z over screen UV to validate the volume path
+  // decoupled from the march. Independent of DisablePrefetch so the
+  // prefetch-pacing path stays usable. Investigation-only.
+  if (volumeUniforms.ProbeEnabled > 0.5f)
   {
     float2 uv = (in.position.xy + 0.5) / volumeUniforms.viewportSize;
     float pz = volumeUniforms.ProbeZ;
-    // TEMP-DIAG (VTK_METAL_TEST_PROBE_RAW): flags[3] < 0 renders the RAW
+    // TEMP-DIAG (VTK_METAL_TEST_PROBE_RAW): ProbeZ < 0 renders the RAW
     // texture plane i=|pz| directly — shows what the GPU texture holds,
     // independent of any swizzle logic.
     if (pz < -0.25f)
@@ -7197,15 +7228,15 @@ fragment VolumeFragmentOut fragment_volume_fullscreen_main(
     constant VolumeLightUniforms& volumeLights [[buffer(4)]]) {
 
   VolumeFragmentOut output;
-  // TEMP PROBE (VTK_METAL_TEST_NOPREFETCH doubles as probe toggle when
-  // combined with VTK_METAL_TEST_RG8): render sampleVolumeScalar at fixed
-  // z=0.5 over screen UV to validate the volume path decoupled from the
-  // march. Investigation-only.
-  if (volumeUniforms.DisablePrefetch > 0.5f)
+  // TEMP PROBE (ProbeEnabled, VTK_METAL_TEST_PROBE / PROBE_Z): render
+  // sampleVolumeScalar at fixed z over screen UV to validate the volume path
+  // decoupled from the march. Independent of DisablePrefetch so the
+  // prefetch-pacing path stays usable. Investigation-only.
+  if (volumeUniforms.ProbeEnabled > 0.5f)
   {
     float2 uv = (in.position.xy + 0.5) / volumeUniforms.viewportSize;
     float pz = volumeUniforms.ProbeZ;
-    // TEMP-DIAG (VTK_METAL_TEST_PROBE_RAW): flags[3] < 0 renders the RAW
+    // TEMP-DIAG (VTK_METAL_TEST_PROBE_RAW): ProbeZ < 0 renders the RAW
     // texture plane i=|pz| directly — shows what the GPU texture holds,
     // independent of any swizzle logic.
     if (pz < -0.25f)
@@ -7375,19 +7406,31 @@ fragment VolumeFragmentOutRTT fragment_volume_rtt_main(
   if (!s.valid) { output.color = float4(0.0); output.depth = 1.0; return output; }
 
   float stepSize = physicalSampleStep(rayDir, volumeUniforms);
-  float jitter = (volumeUniforms.useJittering > 0.5
+  float jSel = (volumeUniforms.useJittering > 0.5
       ? (volumeUniforms.useIGNJitter > 0.5
             ? sampleIGNJitter(in.position.xy, volumeUniforms.jitterBlockSize)
             : sampleJitterNoise(blueNoiseTexture, in.position.xy, volumeUniforms.viewportSize.y, volumeUniforms.jitterBlockSize))
-      : 1.0) * stepSize;
+      : 1.0f);
   // JQUANT (§35): quantize the jittered phase only; J0 (1.0 fallback) is exact.
   if (volumeUniforms.useJittering > 0.5f)
-    jitter = quantizeJitterPhase(jitter / stepSize, volumeUniforms.JitterQuantLevels) * stepSize;
+    jSel = quantizeJitterPhase(jSel, volumeUniforms.JitterQuantLevels);
+  // JSCALE probe (JitterScale), matching the main path's phase-spread scaling.
+  float jScale = volumeUniforms.JitterScale;
+  jScale = (jScale >= 0.0f && jScale <= 1.0f) ? jScale : 1.0f;
+  float jitter = mix(1.0f, jSel, jScale) * stepSize;
   // Start at the entry point setupVolumeRay produced (box + near-plane +
   // clip-plane adjusted). For parallel rays rayOrigin is the proxy entry, so
   // the distance must be measured from rayOrigin; the old parallel ? 0.0 form
   // ignored the clipped entryPoint.
   float tStart = dot(s.entryPoint - rayOrigin, rayDir);
+  // Camera-inside near-plane parity with marchVolume: march from the anchor if
+  // it lies beyond the reconstructed entry.
+  if (volumeUniforms.useCameraInsideNearClip > 0.5 &&
+      volumeUniforms.useParallelProjection < 0.5)
+  {
+    float tStartAnchor = dot(localPos - cameraPos, rayDir);
+    if (tStartAnchor > tStart) { tStart = tStartAnchor; }
+  }
   MarchParams p = {rayOrigin, rayDir, tStart, s.totalBoxT, stepSize, jitter, s.tTerminateMax,
       blockMinGlobal, blockMaxGlobal, texMinGlobal, texMaxGlobal, true};
 
@@ -7680,7 +7723,7 @@ fragment VolumeFragmentOut fragment_volume_grid_traversal_main(
     float stepSize = physicalSampleStep(rayDir, volumeUniforms);
     float jitter = volumeUniforms.useJittering > 0.5
         ? (volumeUniforms.useIGNJitter > 0.5
-              ? sampleIGNJitter(in.position.xy + float2(0.5, 0.5), volumeUniforms.jitterBlockSize) * stepSize
+              ? sampleIGNJitter(in.position.xy, volumeUniforms.jitterBlockSize) * stepSize
               : sampleJitterNoise(blueNoiseTexture, in.position.xy, volumeUniforms.viewportSize.y, volumeUniforms.jitterBlockSize) * stepSize)
         : 1.0 * stepSize;
     // JQUANT (§35): quantize the jittered phase only.
@@ -8069,7 +8112,10 @@ kernel void volume_segment_build(
   }
   const int steps = stepsPre;
   const float4 mmInfo = b.minMaxInfo;
-  const bool active = steps > 0 &&
+  // Gap records pack (start<<16 | end) into one u32, so a ray longer than
+  // 16 bits of step index would truncate its endpoints. Fall back to the
+  // safe composite-all path (cnt=0) for those rare huge-step rays.
+  const bool active = steps > 0 && steps <= 0xFFFF &&
       mmInfo.x > 0.5f && mmInfo.y > 0.5f && mmInfo.z > 0.5f && mmInfo.w > 0.5f;
 
   // Gap storage: four u32 registers packing two u16 pairs each (start<<16|end),
