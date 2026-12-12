@@ -6097,16 +6097,32 @@ inline half4 marchVolumeUnified(
       {
         marchOpaque = true;
       }
+      // Once marchDone latches, suppressAccum is set for every remaining sample,
+      // so grinding through the rest of the batches cannot change the result
+      // (variant 6/7 unrolled consumer; variant 8 reuses this fallback).
+      if (marchDone)
+      {
+        break;
+      }
       const int nBatch = (maxSteps - i >= unrollN) ? unrollN : (maxSteps - i);
+      // Prefetch must use the same sample position the scalar path resolves:
+      // rectilinear grids remap the proxy lattice point, so the unrolled
+      // fetches have to run through rectilinearSamplePosition like MV9_FETCH.
+      // (Without this the batch consumer sampled the un-rectified proxy point
+      // for every tap.)
+#define BATCH_FETCH_POS(_j) \
+      (doRectilinear ? rectilinearSamplePosition(evalPoint + (float)(_j) * evalStep, true, rectCoords, volumeUniforms) \
+                     : (evalPoint + (float)(_j) * evalStep))
       float bs[8];
-      if (nBatch > 0) { bs[0] = sampleVolumeScalar(volumeTexture, evalPoint); }
-      if (nBatch > 1) { bs[1] = sampleVolumeScalar(volumeTexture, evalPoint + evalStep); }
-      if (nBatch > 2) { bs[2] = sampleVolumeScalar(volumeTexture, evalPoint + 2.0 * evalStep); }
-      if (nBatch > 3) { bs[3] = sampleVolumeScalar(volumeTexture, evalPoint + 3.0 * evalStep); }
-      if (nBatch > 4) { bs[4] = sampleVolumeScalar(volumeTexture, evalPoint + 4.0 * evalStep); }
-      if (nBatch > 5) { bs[5] = sampleVolumeScalar(volumeTexture, evalPoint + 5.0 * evalStep); }
-      if (nBatch > 6) { bs[6] = sampleVolumeScalar(volumeTexture, evalPoint + 6.0 * evalStep); }
-      if (nBatch > 7) { bs[7] = sampleVolumeScalar(volumeTexture, evalPoint + 7.0 * evalStep); }
+      if (nBatch > 0) { bs[0] = sampleVolumeScalar(volumeTexture, BATCH_FETCH_POS(0)); }
+      if (nBatch > 1) { bs[1] = sampleVolumeScalar(volumeTexture, BATCH_FETCH_POS(1)); }
+      if (nBatch > 2) { bs[2] = sampleVolumeScalar(volumeTexture, BATCH_FETCH_POS(2)); }
+      if (nBatch > 3) { bs[3] = sampleVolumeScalar(volumeTexture, BATCH_FETCH_POS(3)); }
+      if (nBatch > 4) { bs[4] = sampleVolumeScalar(volumeTexture, BATCH_FETCH_POS(4)); }
+      if (nBatch > 5) { bs[5] = sampleVolumeScalar(volumeTexture, BATCH_FETCH_POS(5)); }
+      if (nBatch > 6) { bs[6] = sampleVolumeScalar(volumeTexture, BATCH_FETCH_POS(6)); }
+      if (nBatch > 7) { bs[7] = sampleVolumeScalar(volumeTexture, BATCH_FETCH_POS(7)); }
+#undef BATCH_FETCH_POS
       bool refillNeeded = false;
 #define PROC_UNROLL_SAMPLE(_j) \
       { \
@@ -6128,7 +6144,7 @@ inline half4 marchVolumeUnified(
         } else { \
           seenInBounds = true; \
         } \
-        if (useMinMax) { \
+        if (!batchAbort && useMinMax) { \
           float3 mmPos = clamp(evalPoint, float3(0.0), float3(1.0)); \
           int3 newCell = min(int3(mmPos * mmDimF), int3(mmDimF) - 1); \
           if (any(newCell != curCell)) { \

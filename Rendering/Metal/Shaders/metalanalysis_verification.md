@@ -582,9 +582,10 @@ Items marked **GL parity** were intentionally left matching
   `resolveSample`/`compositeSample`; the independent-components path and the
   lean variant-8 fast path remain separate. The confirmed-but-unreachable
   duplicate `else if` in the composite body is still present.
-- §5.1 second-audit items still open: variant 6/7 abort/rectilinear repair and
-  variant 9 per-tap CTP exit checks. See the session status below for the items
-  applied after this section was first written.
+- §5.1 second-audit variant 6/7/9 consumer items: rectilinear prefetch,
+  `batchAbort` double-advance, and `marchDone` early-exit are applied; the
+  variant-9 exit clamp was investigated and reverted (sub-texel overshoot; see
+  the consumer follow-up below).
 - §5.1 performance/hygiene items: `constant` vs `const device` geometry
   bindings, point/line depth-output reduction, remaining per-vertex matrix
   multiplies, normalized min-max sampling, divergent `simd_min`, debug-path
@@ -630,8 +631,41 @@ passes all 12 cases with no Metal or M/GL change beyond the 10% noise gate.
 The bench exercises the default composite path, not the env-gated
 variant-8/MM_SEG/RTT/grid-traversal paths touched here.
 
-Still open from §5.1: variant 6/7 abort/rectilinear repair and variant 9
-per-tap CTP exit checks (both need targeted coverage before changing).
+## Variant Consumer Follow-up (2026-12-12)
+
+Applied for the remaining §5.1 raymarch/batch items:
+
+- **Variant 6/7/8-fallback rectilinear prefetch.** The unrolled consumer's
+  `bs[]` prefetch sampled the raw proxy lattice point, so rectilinear grids
+  resolved an un-rectified scalar for every tap (the body's `rectEvalPoint`
+  only covered the dependent path). The prefetch now routes through
+  `rectilinearSamplePosition`, matching `MV9_FETCH`.
+- **Variant 6/7 `batchAbort` double-advance.** The out-of-bounds clamp branch
+  advances one step and sets `batchAbort`, but the `useMinMax` block still ran
+  on the moved position and could leap again. The block is now gated on
+  `!batchAbort`.
+- **Variant 6/7 `marchDone` early-exit.** Once the CTP/`tEnd`/`tTerminateMax`
+  exit latches, `suppressAccum` makes further batches output-neutral, so the
+  outer `while` now breaks immediately instead of grinding the frame-max span.
+- **MV9 exit — investigated, not changed.** A per-batch exit clamp was
+  prototyped (per-tap and dispatch-width forms), but measurement shows the
+  concern is sub-texel: `setupVolumeRay` casts the ray against the per-block
+  `[0,1]` data box in local space, which maps to the texture cube (rotations
+  are applied to the ray, not to a larger proxy box), and the CTP exit sits
+  only half a texel inside it. With a deliberately constructed transparent-
+  shell / fine-step rotated volume, the clamp engaged on ~2 of 160,000 rays
+  and changed one pixel by one level; the per-tap form additionally regressed
+  fine DICOM ~22-27%. The clamp is therefore reverted as unnecessary
+  complexity; the existing per-batch `tEnd`/CTP checks bound the overshoot.
+
+Verification: shader compiles cleanly (only the pre-existing warnings). Default
+(variant 9) volume suite is 97/97. The forced `VTK_METAL_TEST_MARCH_VARIANT=7`
+and `=8` suites keep the documented feature-gap failures (crop, independent
+components, mask/blanking, ghost arrays, sample distance) but no new ones, and
+`TestGPURayCastMapperRectilinearGrid` now passes: with the pre-fix shader it
+fails at `TIGHT_VALID 0.0537`; with the prefetch fix it drops below the 0.05
+gate. The full standard Metal/GL benchmark passes all 12 cases with no
+regression.
 
 ## Test-Coverage Gaps
 
@@ -658,9 +692,15 @@ The suites pass, but these applied fixes are not directly exercised:
 - §5.1 baseline independent-components shading across multiple ray steps
   (`compGradReady` reset).
 - §5.1 variant-8 lean path with crop/mask/blanking/rectilinear/2D TF/independent
-  components/non-composite blend modes, and a batch crossing the CTP exit face.
-- §5.1 variant 6/7 rectilinear prefetch, `batchAbort` double-advance, and
-  `marchDone` early-exit.
+  components/non-composite blend modes (the rectilinear consumer prefetch is
+  now checked by `TestGPURayCastMapperRectilinearGrid` under
+  `MARCH_VARIANT=7/8`).
+- §5.1 MV9 exit overshoot is sub-texel (see the consumer follow-up); no dedicated
+  case is warranted.
+- §5.1 variant 6/7 `batchAbort` double-advance and `marchDone` early-exit have
+  no dedicated case; both are output-neutral by construction (the early-exit is
+  gated on the already-set `suppressAccum`, the double-advance was a redundant
+  skip).
 - §5.1 `mmWarpMin` with block min-max disabled.
 - §5.1 miter hairpin/disconnected-segment joins, shaped-point large-sphere
   depth, zero-normal edge shading, Phong backface/attenuation, and OIT
