@@ -571,9 +571,10 @@ Items marked **GL parity** were intentionally left matching
 ## Still Not Applied
 
 - §1.6 `fc_segHop` batch/gap re-sync (output-safe missed optimization).
-- §3.2 performance validation of the MV9 register diet (the functional
-  `VTK_METAL_TEST_FRAG_BATCH=48` path passes, but occupancy/FPS still need a
-  Metal benchmark).
+- §3.2 register-diet benchmark is done (see the FRAG_BATCH measurements in the
+  consumer follow-up): the default caps (dense-fine 1, lean-fine 16) are optimal;
+  forcing 48 costs 2.2x on dense NIFTI and 1.25x on sparse DICOM, so the wide
+  rungs must stay dead-stripped unless explicitly requested.
 - §3.3 SIMD-group atomics (paused: the earlier SIMD experiment crashed under
   `VTK_METAL_TEST_MM_SEG=1` and was reverted).
 - §4.2 compile-time gating of the pure-debug flag fields.
@@ -657,6 +658,22 @@ Applied for the remaining §5.1 raymarch/batch items:
   and changed one pixel by one level; the per-tap form additionally regressed
   fine DICOM ~22-27%. The clamp is therefore reverted as unnecessary
   complexity; the existing per-batch `tEnd`/CTP checks bound the overshoot.
+
+- **MV9 register-diet measurement (2026-12-13).** Direct
+  `vtkMetalGLVisualComparison --bench --backend metal`, 12 frames x 2 runs,
+  1024^2, SD0.5, `MARCH_VARIANT=9`, default minmax/accel. Metal ms/frame:
+
+  | FRAG_BATCH | NIFTI (dense-fine) | DICOM-y (sparse-lean) |
+  | --- | --- | --- |
+  | default (1 / 16) | **14.03** | **33.83** |
+  | 48 | 30.79 (2.2x) | 42.35 (1.25x) |
+  | 16 | 14.87 | 33.45 |
+  | 8 | 14.47 | 42.88 (1.27x) |
+
+  The default compile-time caps are optimal or tied; the 48/32 rungs hurt both
+  workloads and staying dead-stripped unless `fc_fragBatch` explicitly selects
+  them is correct. (The bench script strips `VTK_METAL_TEST_*`, so this ran the
+  harness directly.)
 
 Verification: shader compiles cleanly (only the pre-existing warnings). Default
 (variant 9) volume suite is 97/97. The forced `VTK_METAL_TEST_MARCH_VARIANT=7`
