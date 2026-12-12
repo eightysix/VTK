@@ -4129,10 +4129,11 @@ inline half3 computePhongLightingVolumeFast(half3 sampleColor, half3 normal, hal
     }
     if (nDotL > 0.0h) {
       half3 diffuse = nDotL * diffuseMat * sampleColor;
-      // Fast specular skip: pow(vDotR,20) < 1e-6 for vDotR<0.5 (0.5^20=9e-7),
-      // negligible vs diffuse. Skip pow ALU for ~50% of shaded samples.
+      // Fast specular skip: 0.5^10 < 1/255, so the cutoff is only negligible
+      // for shininess >= 10. Below that it clips a visible highlight ring
+      // (e.g. shininess 1), so evaluate the full Phong term.
       half3 specular = half3(0.0h);
-      if (vDotR > 0.5h) {
+      if (vDotR > ((shininess >= 10.0h) ? 0.5h : 0.0h)) {
         specular = fast::pow(vDotR, shininess) * specularMat;
       }
       return ambientMat * sampleColor + diffuse + specular;
@@ -8342,7 +8343,11 @@ fragment VolumeFragmentOutRTT fragment_volume_rtt_main(
   // JQUANT (§35): quantize the jittered phase only; J0 (1.0 fallback) is exact.
   if (volumeUniforms.useJittering > 0.5f)
     jitter = quantizeJitterPhase(jitter / stepSize, volumeUniforms._padCropFlags[5]) * stepSize;
-  float tStart = parallel ? 0.0 : dot(s.entryPoint - cameraPos, rayDir);
+  // Start at the entry point setupVolumeRay produced (box + near-plane +
+  // clip-plane adjusted). For parallel rays rayOrigin is the proxy entry, so
+  // the distance must be measured from rayOrigin; the old parallel ? 0.0 form
+  // ignored the clipped entryPoint.
+  float tStart = dot(s.entryPoint - rayOrigin, rayDir);
   MarchParams p = {rayOrigin, rayDir, tStart, s.totalBoxT, stepSize, jitter, s.tTerminateMax,
       blockMinGlobal, blockMaxGlobal, texMinGlobal, texMaxGlobal, true};
 
