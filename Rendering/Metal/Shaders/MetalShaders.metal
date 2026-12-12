@@ -4139,6 +4139,262 @@ inline float3 stepsToBlockEdge(float3 pos, float3 evalStep, float3 loN, float3 h
   return steps;
 }
 
+// Shared per-sample resolve/composite for the scalar (non-independent) path.
+// The frame carries the bindings/invariants once per fragment so the calls
+// below stay small; fc_blendMode/latch/driver policy remain function constants
+// or caller state.
+struct VolumeSampleFrame {
+  texture3d<float> volumeTexture;
+  texture2d<float> transferFunctionTexture;
+  texture2d<float> transferFunctionTexture1;
+  texture2d<float> transferFunctionTexture2;
+  texture2d<float> transferFunctionTexture3;
+  texture2d<float> transferFunction2DTexture;
+  texture3d<float> transfer2DYAxisTexture;
+  texture2d<float> gradientOpacityTexture;
+  texture3d<float> maskTexture;
+  texture2d<float> labelMapTransferTexture;
+  texture3d<float> normalTexture;
+  half scalarScale;
+  half scalarBias;
+  half secondScale;
+  half secondBias;
+  half gradNormFactor;
+  float maskScale;
+  float maskBias;
+  float numLabels;
+  half3 viewDirHalf;
+  half3 ambientMat;
+  half3 diffuseMat;
+  half3 specularMat;
+  half shininessMat;
+  float3 boundsSize;
+};
+
+struct SampleResult {
+  bool skip;
+  half scalarNorm;
+  half4 colorOpacity;
+  half3 color;
+  half opacity;
+  half intensityNorm;
+};
+
+__attribute__((always_inline)) inline SampleResult resolveSample(
+    const thread VolumeSampleFrame& sf,
+    constant VolumeMapperUniforms& volumeUniforms,
+    constant PerBlockData& b,
+    constant VolumeLightUniforms* lightUniforms,
+    float3 rPosC, bool skip, half scalar,
+    float3 currentPoint, float3 stepVec, uint idx,
+    half accumulatedOpacity, half kExitAcc,
+    thread float3* firstOpaquePos, thread bool* haveOpaquePos)
+{
+  SampleResult r;
+  r.skip = skip;
+  r.scalarNorm = saturate(half(scalar) * sf.scalarScale + sf.scalarBias);
+  r.colorOpacity = half4(0.0h);
+  r.color = half3(0.0h);
+  r.opacity = 0.0h;
+  r.intensityNorm = 0.0h;
+  if (fc_blendMode == 1 || fc_blendMode == 2) {
+    return r;
+  }
+
+  half4 c = half4(0.0h);
+  half maskLabel = 0.0h;
+  if (!skip) {
+    if (fc_transfer2D) {
+      half secondNorm;
+      if (volumeUniforms.transfer2DUseGradient > 0.5) {
+        half4 g2 = computeGradientFast(sf.volumeTexture, rPosC, b.gradientStep.xyz,
+            volumeUniforms.volumeToTexture, sf.gradNormFactor);
+        secondNorm = g2.w;
+      } else {
+        secondNorm = half(sampleSecondScalar(sf.transfer2DYAxisTexture, rPosC) *
+            sf.secondScale + sf.secondBias);
+      }
+      c = sampleTransferFunction2D(sf.transferFunction2DTexture,
+          float2(float(r.scalarNorm), float(secondNorm)));
+    } else if (fc_mask) {
+      float rawMask = sf.maskTexture.sample(sNearest, rPosC, level(0)).r;
+      float maskVal = rawMask * sf.maskScale + sf.maskBias;
+      if (volumeUniforms.maskType > 0.5) {
+        if (maskVal > 0.0) {
+          c = sampleTransferFunction(sf.transferFunctionTexture,
+              float2(float(r.scalarNorm), 0.5));
+        } else {
+          skip = true;
+        }
+      } else {
+        if (sf.numLabels > 0.0) {
+          float label = floor(maskVal + 0.5);
+          if (label > 0.0) {
+            label = clamp(label, 1.0, sf.numLabels - 1.0);
+            maskLabel = half(label);
+            float labelY = (label + 0.5) / sf.numLabels;
+            c = half4(sf.labelMapTransferTexture.sample(sNearest,
+                float2(float(r.scalarNorm), labelY), level(0)));
+          } else {
+            c = sampleTransferFunction(sf.transferFunctionTexture,
+                float2(float(r.scalarNorm), 0.5));
+          }
+        } else {
+          c = sampleTransferFunction(sf.transferFunctionTexture,
+              float2(float(r.scalarNorm), 0.5));
+        }
+      }
+    } else if (fc_dependentRGBA) {
+      float4 s4_dep = sampleVolumeTexel(sf.volumeTexture, rPosC);
+      half rgbaOpacity = sampleTransferFunction(sf.transferFunctionTexture,
+          float2(s4_dep.a, 0.5)).a;
+      c = half4(half3(s4_dep.rgb), rgbaOpacity);
+    } else if (fc_dependentLA) {
+      float4 s4_dep = sampleVolumeTexel(sf.volumeTexture, rPosC);
+      half4 laColor = sampleTransferFunction(sf.transferFunctionTexture,
+          float2(float(r.scalarNorm), 0.5));
+      half lastMin = half(volumeUniforms.scalarMinComp[1]);
+      half lastMax = half(volumeUniforms.scalarMaxComp[1]);
+      half lastNorm = saturate((half(s4_dep.g) - lastMin) /
+          max(lastMax - lastMin, 1e-4h));
+      half laOpacity = sampleTransferFunction(sf.transferFunctionTexture,
+          float2(float(lastNorm), 0.5)).a;
+      c = half4(laColor.rgb, laOpacity);
+    } else {
+      c = sampleTransferFunction(sf.transferFunctionTexture,
+          float2(float(r.scalarNorm), 0.5));
+    }
+  }
+
+  if (fc_blendMode == 3) {
+    if (!skip) {
+      r.intensityNorm = volumeUniforms.scalarMin +
+          (volumeUniforms.scalarMax - volumeUniforms.scalarMin) * r.scalarNorm;
+    }
+    r.colorOpacity = c;
+    r.skip = skip;
+    return r;
+  }
+  if (fc_blendMode == 4) {
+    r.colorOpacity = c;
+    r.skip = skip;
+    return r;
+  }
+
+  half3 col = half3(0.0h);
+  half opa = 0.0h;
+  if (!skip) {
+    col = c.rgb;
+    opa = c.a;
+  }
+  half4 sharedGrad = half4(0.0h);
+  half4 sharedDensityGrad = half4(0.0h);
+  bool sharedGradReady = false;
+  bool sharedDensityReady = false;
+  if (!skip && fc_gradientOpacity && opa > 0.0h && maskLabel == 0.0h) {
+    if (fc_computeNormalFromOpacity && !fc_normalTexture) {
+      sharedGrad = computeScalarAndDensityGradient(sf.volumeTexture,
+          sf.transferFunctionTexture, sf.transferFunctionTexture1,
+          sf.transferFunctionTexture2, sf.transferFunctionTexture3, rPosC,
+          b.gradientStep.xyz, volumeUniforms.volumeToTexture, sf.gradNormFactor,
+          sf.scalarScale, sf.scalarBias, sharedDensityGrad);
+      sharedDensityReady = true;
+    } else {
+      sharedGrad = computeGradientFast(sf.volumeTexture, rPosC,
+          b.gradientStep.xyz, volumeUniforms.volumeToTexture, sf.gradNormFactor);
+    }
+    sharedGradReady = true;
+    opa *= sampleGradientOpacity(sf.gradientOpacityTexture, float(sharedGrad.w));
+  }
+  if (!skip && fc_shading && opa > 0.0h && maskLabel == 0.0h &&
+      (accumulatedOpacity <= kExitAcc || fc_exitTheta)) {
+    half3 n;
+    if (fc_normalTexture) {
+      half4 ns = half4(sf.normalTexture.sample(sVolume, rPosC, level(0)));
+      n = normalize(ns.xyz * 2.0h - 1.0h);
+    } else if (fc_computeNormalFromOpacity) {
+      n = sharedDensityReady ? sharedDensityGrad.xyz :
+          computeDensityGradientFast(sf.volumeTexture, sf.transferFunctionTexture,
+              sf.transferFunctionTexture1, sf.transferFunctionTexture2,
+              sf.transferFunctionTexture3, rPosC, b.gradientStep.xyz,
+              volumeUniforms.volumeToTexture, sf.gradNormFactor, 0,
+              sf.scalarScale, sf.scalarBias).xyz;
+    } else {
+      n = sharedGradReady ? sharedGrad.xyz :
+          computeGradientFast(sf.volumeTexture, rPosC, b.gradientStep.xyz,
+              volumeUniforms.volumeToTexture, sf.gradNormFactor).xyz;
+    }
+    if (lightUniforms != nullptr && !fc_defaultLighting) {
+      col = computeVolumeLighting(col, n, -sf.viewDirHalf, sf.ambientMat,
+          sf.diffuseMat, sf.specularMat, sf.shininessMat, *lightUniforms,
+          volumeUniforms.volumeBoundsMin.xyz + (currentPoint +
+              stepVec * (float)idx) * sf.boundsSize);
+    } else {
+      bool twoSided = (lightUniforms != nullptr &&
+          lightUniforms->twoSidedLighting != 0);
+      col = computePhongLightingVolumeFast(col, n, -sf.viewDirHalf,
+          -sf.viewDirHalf, sf.ambientMat, sf.diffuseMat, sf.specularMat,
+          sf.shininessMat, twoSided);
+    }
+  } else if (!skip && fc_shading && opa > 0.0h && maskLabel == 0.0h) {
+    col = sf.ambientMat * col;
+  } else if (!skip && fc_shading && maskLabel != 0.0h) {
+    col = sf.ambientMat * col;
+  }
+  if (fc_renderToTexture && haveOpaquePos != nullptr && *haveOpaquePos &&
+      opa > 0.0h) {
+    *firstOpaquePos = currentPoint + stepVec * (float)idx;
+    *haveOpaquePos = false;
+  }
+  r.color = col;
+  r.opacity = opa;
+  r.skip = skip;
+  return r;
+}
+
+__attribute__((always_inline)) inline void compositeSample(
+    SampleResult r,
+    constant VolumeMapperUniforms& volumeUniforms,
+    thread half3& accumulatedColor,
+    thread half& accumulatedOpacity,
+    thread half& mipMaxScalar,
+    thread half& minipMinScalar,
+    thread half& avgBlendSum,
+    thread int& avgBlendCount,
+    thread half& additiveSum,
+    thread bool& firstBlendSample)
+{
+  if (fc_blendMode == 1) {
+    if (!r.skip) {
+      if (firstBlendSample || mipMaxScalar < r.scalarNorm) {
+        mipMaxScalar = r.scalarNorm;
+      }
+      firstBlendSample = false;
+    }
+  } else if (fc_blendMode == 2) {
+    if (!r.skip) {
+      if (firstBlendSample || minipMinScalar > r.scalarNorm) {
+        minipMinScalar = r.scalarNorm;
+      }
+      firstBlendSample = false;
+    }
+  } else if (fc_blendMode == 3) {
+    if (!r.skip && r.intensityNorm >= half(volumeUniforms.averageIPRangeMin) &&
+        r.intensityNorm <= half(volumeUniforms.averageIPRangeMax)) {
+      avgBlendSum += r.colorOpacity.a * r.scalarNorm;
+      avgBlendCount++;
+    }
+  } else if (fc_blendMode == 4) {
+    if (!r.skip) {
+      additiveSum += r.colorOpacity.a * r.scalarNorm;
+    }
+  } else {
+    half w = 1.0h - accumulatedOpacity;
+    accumulatedColor += w * (r.color * r.opacity);
+    accumulatedOpacity += w * r.opacity;
+  }
+}
+
 inline half4 marchVolumeUnified(
     MarchParams p,
     half3 initialColor, half initialOpacity, half4 slabFar,
@@ -4477,6 +4733,32 @@ inline half4 marchVolumeUnified(
   // Hoisted once; every exit site below compares against this single const.
   half kExitAcc =
       fc_exitTheta ? half(volumeUniforms.exitAlpha) : (1.0h - 1.0h / 255.0h);
+  VolumeSampleFrame sampleFrame;
+  sampleFrame.volumeTexture = volumeTexture;
+  sampleFrame.transferFunctionTexture = transferFunctionTexture;
+  sampleFrame.transferFunctionTexture1 = transferFunctionTexture1;
+  sampleFrame.transferFunctionTexture2 = transferFunctionTexture2;
+  sampleFrame.transferFunctionTexture3 = transferFunctionTexture3;
+  sampleFrame.transferFunction2DTexture = transferFunction2DTexture;
+  sampleFrame.transfer2DYAxisTexture = transfer2DYAxisTexture;
+  sampleFrame.gradientOpacityTexture = gradientOpacityTexture;
+  sampleFrame.maskTexture = maskTexture;
+  sampleFrame.labelMapTransferTexture = labelMapTransferTexture;
+  sampleFrame.normalTexture = normalTexture;
+  sampleFrame.scalarScale = scalarScale;
+  sampleFrame.scalarBias = scalarBias;
+  sampleFrame.secondScale = secondScale;
+  sampleFrame.secondBias = secondBias;
+  sampleFrame.gradNormFactor = gradNormFactor;
+  sampleFrame.maskScale = maskScale;
+  sampleFrame.maskBias = maskBias;
+  sampleFrame.numLabels = numLabels;
+  sampleFrame.viewDirHalf = viewDirHalf;
+  sampleFrame.ambientMat = ambientMat;
+  sampleFrame.diffuseMat = diffuseMat;
+  sampleFrame.specularMat = specularMat;
+  sampleFrame.shininessMat = shininessMat;
+  sampleFrame.boundsSize = boundsSize;
   // Slab passes (fc_slabMode) inherit the NEAR-side composite (slabFar, the
   // premultiplied RGBA of the ray-order-earlier passes, sampled by
   // fragment_volume_main from the ping-pong feedback texture) so the
@@ -5282,195 +5564,12 @@ inline half4 marchVolumeUnified(
       } \
     } \
   } else { \
-    half scalarNorm = saturate(half(_scalar) * scalarScale + scalarBias); \
-    if (fc_blendMode == 1) { \
-      if (!skip) { if (firstBlendSample || mipMaxScalar < scalarNorm) mipMaxScalar = scalarNorm; firstBlendSample = false; } \
-    } else if (fc_blendMode == 2) { \
-      if (!skip) { if (firstBlendSample || minipMinScalar > scalarNorm) minipMinScalar = scalarNorm; firstBlendSample = false; } \
-    } else if (fc_blendMode == 3) { \
-      if (!skip) { \
-        half4 c = half4(0.0h); \
-        if (fc_transfer2D) { \
-          half secondNorm; \
-          if (volumeUniforms.transfer2DUseGradient > 0.5) { \
-            half4 g2 = computeGradientFast(volumeTexture, rPosC, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor); \
-            secondNorm = g2.w; \
-          } else { \
-            secondNorm = half(sampleSecondScalar(transfer2DYAxisTexture, rPosC) * secondScale + secondBias); \
-          } \
-          c = sampleTransferFunction2D(transferFunction2DTexture, float2(float(scalarNorm), float(secondNorm))); \
-        } else if (fc_mask) { \
-          float rawMask = maskTexture.sample(sNearest, rPosC, level(0)).r; \
-          float maskVal = rawMask * maskScale + maskBias; \
-          if (volumeUniforms.maskType > 0.5) { \
-            if (maskVal > 0.0) c = sampleTransferFunction(transferFunctionTexture, float2(float(scalarNorm), 0.5)); \
-            else skip = true; \
-          } else { \
-            if (numLabels > 0.0) { \
-              float label = floor(maskVal + 0.5); \
-              if (label > 0.0) { label = clamp(label, 1.0, numLabels - 1.0); float labelY = (label + 0.5) / numLabels; c = half4(labelMapTransferTexture.sample(sNearest, float2(float(scalarNorm), labelY), level(0))); } \
-              else c = sampleTransferFunction(transferFunctionTexture, float2(float(scalarNorm), 0.5)); \
-            } else c = sampleTransferFunction(transferFunctionTexture, float2(float(scalarNorm), 0.5)); \
-          } \
-        } else if (fc_dependentRGBA) { \
-          float4 s4_dep_ = sampleVolumeTexel(volumeTexture, rPosC); \
-          half rgbaOpacity = sampleTransferFunction(transferFunctionTexture, float2(s4_dep_.a, 0.5)).a; \
-          c = half4(half3(s4_dep_.rgb), rgbaOpacity); \
-        } else if (fc_dependentLA) { \
-          float4 s4_dep_ = sampleVolumeTexel(volumeTexture, rPosC); \
-          half4 laColor = sampleTransferFunction(transferFunctionTexture, float2(float(scalarNorm), 0.5)); \
-          half lastMin = half(volumeUniforms.scalarMinComp[1]); \
-          half lastMax = half(volumeUniforms.scalarMaxComp[1]); \
-          half lastNorm = saturate((half(s4_dep_.g) - lastMin) / max(lastMax - lastMin, 1e-4h)); \
-          half laOpacity = sampleTransferFunction(transferFunctionTexture, float2(float(lastNorm), 0.5)).a; \
-          c = half4(laColor.rgb, laOpacity); \
-        } else { \
-          c = sampleTransferFunction(transferFunctionTexture, float2(float(scalarNorm), 0.5)); \
-        } \
-        if (!skip) { \
-          half intensityNorm = volumeUniforms.scalarMin + (volumeUniforms.scalarMax - volumeUniforms.scalarMin) * scalarNorm; \
-          if (intensityNorm >= half(volumeUniforms.averageIPRangeMin) && intensityNorm <= half(volumeUniforms.averageIPRangeMax)) { avgBlendSum += c.a * scalarNorm; avgBlendCount++; } \
-        } \
-      } \
-    } else if (fc_blendMode == 4) { \
-      if (!skip) { \
-        half4 c = half4(0.0h); \
-        if (fc_transfer2D) { \
-          half secondNorm; \
-          if (volumeUniforms.transfer2DUseGradient > 0.5) { \
-            half4 g2 = computeGradientFast(volumeTexture, rPosC, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor); \
-            secondNorm = g2.w; \
-          } else { \
-            secondNorm = half(sampleSecondScalar(transfer2DYAxisTexture, rPosC) * secondScale + secondBias); \
-          } \
-          c = sampleTransferFunction2D(transferFunction2DTexture, float2(float(scalarNorm), float(secondNorm))); \
-        } else if (fc_mask) { \
-          float rawMask = maskTexture.sample(sNearest, rPosC, level(0)).r; \
-          float maskVal = rawMask * maskScale + maskBias; \
-          if (volumeUniforms.maskType > 0.5) { \
-            if (maskVal > 0.0) c = sampleTransferFunction(transferFunctionTexture, float2(float(scalarNorm), 0.5)); \
-            else skip = true; \
-          } else { \
-            if (numLabels > 0.0) { \
-              float label = floor(maskVal + 0.5); \
-              if (label > 0.0) { label = clamp(label, 1.0, numLabels - 1.0); float labelY = (label + 0.5) / numLabels; c = half4(labelMapTransferTexture.sample(sNearest, float2(float(scalarNorm), labelY), level(0))); } \
-              else c = sampleTransferFunction(transferFunctionTexture, float2(float(scalarNorm), 0.5)); \
-            } else c = sampleTransferFunction(transferFunctionTexture, float2(float(scalarNorm), 0.5)); \
-          } \
-        } else if (fc_dependentRGBA) { \
-          float4 s4_dep_ = sampleVolumeTexel(volumeTexture, rPosC); \
-          half rgbaOpacity = sampleTransferFunction(transferFunctionTexture, float2(s4_dep_.a, 0.5)).a; \
-          c = half4(half3(s4_dep_.rgb), rgbaOpacity); \
-        } else if (fc_dependentLA) { \
-          float4 s4_dep_ = sampleVolumeTexel(volumeTexture, rPosC); \
-          half4 laColor = sampleTransferFunction(transferFunctionTexture, float2(float(scalarNorm), 0.5)); \
-          half lastMin = half(volumeUniforms.scalarMinComp[1]); \
-          half lastMax = half(volumeUniforms.scalarMaxComp[1]); \
-          half lastNorm = saturate((half(s4_dep_.g) - lastMin) / max(lastMax - lastMin, 1e-4h)); \
-          half laOpacity = sampleTransferFunction(transferFunctionTexture, float2(float(lastNorm), 0.5)).a; \
-          c = half4(laColor.rgb, laOpacity); \
-        } else { \
-          c = sampleTransferFunction(transferFunctionTexture, float2(float(scalarNorm), 0.5)); \
-        } \
-        if (!skip) additiveSum += c.a * scalarNorm; \
-      } \
-    } else { \
-      half4 c = half4(0.0h); \
-      half3 col = half3(0.0h); \
-      half opa = 0.0h; \
-      half maskLabel = 0.0h; \
-      half4 sharedGrad = half4(0.0h); \
-      half4 sharedDensityGrad = half4(0.0h); \
-      bool sharedGradReady = false; \
-      bool sharedDensityReady = false; \
-      if (!skip) { \
-        if (fc_transfer2D) { \
-          half secondNorm; \
-          if (volumeUniforms.transfer2DUseGradient > 0.5) { \
-            half4 g2 = computeGradientFast(volumeTexture, rPosC, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor); \
-            secondNorm = g2.w; \
-          } else { \
-            secondNorm = half(sampleSecondScalar(transfer2DYAxisTexture, rPosC) * secondScale + secondBias); \
-          } \
-          c = sampleTransferFunction2D(transferFunction2DTexture, float2(float(scalarNorm), float(secondNorm))); \
-        } else if (fc_mask) { \
-          float rawMask = maskTexture.sample(sNearest, rPosC, level(0)).r; \
-          float maskVal = rawMask * maskScale + maskBias; \
-          if (volumeUniforms.maskType > 0.5) { \
-            if (maskVal <= 0.0) { skip = true; } \
-            else { c = sampleTransferFunction(transferFunctionTexture, float2(float(scalarNorm), 0.5)); } \
-          } else { \
-            if (numLabels > 0.0) { \
-              float label = floor(maskVal + 0.5); \
-              if (label > 0.0) { \
-                label = clamp(label, 1.0, numLabels - 1.0); \
-                maskLabel = half(label); \
-                float labelY = (label + 0.5) / numLabels; \
-                c = half4(labelMapTransferTexture.sample(sNearest, float2(float(scalarNorm), labelY), level(0))); \
-              } else { \
-                c = sampleTransferFunction(transferFunctionTexture, float2(float(scalarNorm), 0.5)); \
-              } \
-            } else { \
-              c = sampleTransferFunction(transferFunctionTexture, float2(float(scalarNorm), 0.5)); \
-            } \
-          } \
-        } else if (fc_dependentRGBA) { \
-          float4 s4_dep_ = sampleVolumeTexel(volumeTexture, rPosC); \
-          half rgbaOpacity = sampleTransferFunction(transferFunctionTexture, float2(s4_dep_.a, 0.5)).a; \
-          c = half4(half3(s4_dep_.rgb), rgbaOpacity); \
-        } else if (fc_dependentLA) { \
-          float4 s4_dep_ = sampleVolumeTexel(volumeTexture, rPosC); \
-          half4 laColor = sampleTransferFunction(transferFunctionTexture, float2(float(scalarNorm), 0.5)); \
-          half lastMin = half(volumeUniforms.scalarMinComp[1]); \
-          half lastMax = half(volumeUniforms.scalarMaxComp[1]); \
-          half lastNorm = saturate((half(s4_dep_.g) - lastMin) / max(lastMax - lastMin, 1e-4h)); \
-          half laOpacity = sampleTransferFunction(transferFunctionTexture, float2(float(lastNorm), 0.5)).a; \
-          c = half4(laColor.rgb, laOpacity); \
-        } else { \
-          c = sampleTransferFunction(transferFunctionTexture, float2(float(scalarNorm), 0.5)); \
-        } \
-        if (!skip) { col = c.rgb; opa = c.a; } \
-      } \
-      if (!skip && fc_gradientOpacity) { \
-        if (opa > 0.0h && maskLabel == 0.0h) { \
-          if (fc_computeNormalFromOpacity && !fc_normalTexture) { \
-            sharedGrad = computeScalarAndDensityGradient(volumeTexture, transferFunctionTexture, transferFunctionTexture1, transferFunctionTexture2, transferFunctionTexture3, rPosC, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor, scalarScale, scalarBias, sharedDensityGrad); \
-            sharedDensityReady = true; \
-          } else { \
-            sharedGrad = computeGradientFast(volumeTexture, rPosC, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor); \
-          } \
-          sharedGradReady = true; \
-          opa *= sampleGradientOpacity(gradientOpacityTexture, float(sharedGrad.w)); \
-        } \
-      } \
-      if (!skip && fc_shading) { \
-        if (opa > 0.0h && maskLabel == 0.0h && (accumulatedOpacity <= kExitAcc || fc_exitTheta)) { \
-          half3 n; \
-          if (fc_normalTexture) { \
-            half4 ns = half4(normalTexture.sample(sVolume, rPosC, level(0))); \
-            n = normalize(ns.xyz * 2.0h - 1.0h); \
-          } else if (fc_computeNormalFromOpacity) { \
-            n = sharedDensityReady ? sharedDensityGrad.xyz : computeDensityGradientFast(volumeTexture, transferFunctionTexture, transferFunctionTexture1, transferFunctionTexture2, transferFunctionTexture3, rPosC, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor, 0, scalarScale, scalarBias).xyz; \
-          } else { \
-            n = sharedGradReady ? sharedGrad.xyz : computeGradientFast(volumeTexture, rPosC, b.gradientStep.xyz, volumeUniforms.volumeToTexture, gradNormFactor).xyz; \
-          } \
-          if (lightUniforms != nullptr && !fc_defaultLighting) { \
-            col = computeVolumeLighting(col, n, -viewDirHalf, ambientMat, diffuseMat, specularMat, shininessMat, *lightUniforms, volumeUniforms.volumeBoundsMin.xyz + (currentPoint + stepVec * (float)(_idx)) * boundsSize); \
-          } else { \
-            bool twoSided = (lightUniforms != nullptr && lightUniforms->twoSidedLighting != 0); \
-            col = computePhongLightingVolumeFast(col, n, -viewDirHalf, -viewDirHalf, ambientMat, diffuseMat, specularMat, shininessMat, twoSided); \
-          } \
-        } else if (opa > 0.0h && maskLabel == 0.0h) { \
-          col = ambientMat * col; \
-        } else if (maskLabel != 0.0h) { \
-          col = ambientMat * col; \
-        } \
-      } \
-      if (fc_renderToTexture && haveOpaquePos != nullptr && *haveOpaquePos && opa > 0.0h) { *firstOpaquePos = currentPoint + stepVec * (float)(_idx); *haveOpaquePos = false; } \
-      half w = 1.0h - accumulatedOpacity; \
-      accumulatedColor += w * (col * opa); \
-      accumulatedOpacity += w * opa; \
-    } \
+    SampleResult sample = resolveSample(sampleFrame, volumeUniforms, b, lightUniforms, \
+        rPosC, skip, half(_scalar), currentPoint, stepVec, (uint)(_idx), \
+        accumulatedOpacity, kExitAcc, firstOpaquePos, haveOpaquePos); \
+    compositeSample(sample, volumeUniforms, accumulatedColor, accumulatedOpacity, \
+        mipMaxScalar, minipMinScalar, avgBlendSum, avgBlendCount, additiveSum, \
+        firstBlendSample); \
   } \
   }
 

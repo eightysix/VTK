@@ -329,8 +329,10 @@ condition without the latch term, so it is unreachable (the latch is already
 folded into `skip`). It is harmless and left in place for now. The first dedup
 step is applied: `MV9_COMPOSITE` and `MV9_COMPOSITE_LOOP` now share one
 block-scoped `MV9_SAMPLE(_idx, _scalar)` body (unrolled rungs paste it; the
-shaded 8/16 rungs call it from the rolled loop). The remaining four-driver
-convergence is still open.
+shaded 8/16 rungs call it from the rolled loop). The scalar (non-independent)
+resolve and composite stages are now `resolveSample`/`compositeSample`
+helpers used by `MV9_SAMPLE`; the independent-components branch and the
+remaining drivers are still separate.
 
 ---
 
@@ -423,7 +425,8 @@ Applied in this branch:
   (dead `fc_quadGrad`/`PeelUniforms`/unused fragment bindings removed; lean
   surface pipelines now skip the color/UV/cell-ID/scalar-coordinate vertex
   streams they compile out; `MV9_COMPOSITE` and `MV9_COMPOSITE_LOOP` now share
-  one `MV9_SAMPLE` body).
+  one `MV9_SAMPLE` body, and its scalar resolve/composite stages are shared
+  `resolveSample`/`compositeSample` helpers).
 
 Items marked **GL parity** were intentionally left matching
 `vtkOpenGLPolyDataMapper` / `vtkVolumeShaderComposer`.
