@@ -1,11 +1,14 @@
 # Metal Shader Analysis — Verification Report
 
 - **Date:** 2026-12-12
-- **Scope:** `Rendering/Metal/Shaders/MetalShaders.metal` (9606 lines, after the
-  recent correctness/precision fixes) and its C++ mirrors under `Rendering/Metal`.
-- **Method:** source inspection against the current tree; all line references are
-  to the current `MetalShaders.metal` unless another file is named. Shader
-  compiles cleanly with `xcrun -sdk macosx metal -std=metal3.0`.
+- **Scope:** `Rendering/Metal/Shaders/MetalShaders.metal` (8658 lines, after the
+  recent correctness/precision and raymarch-dedup work) and its C++ mirrors under
+  `Rendering/Metal`.
+- **Method:** source inspection against the current tree. Line references in
+  §§1-4 are historical (they predate this branch's fixes); §5 uses current
+  `MetalShaders.metal` line numbers. Shader compiles cleanly with
+  `xcrun -sdk macosx metal -std=metal3.0` (only the pre-existing `currentT` /
+  `useMinMax` unused-variable warnings).
 - **Test context:** core (175/175), volume (97/97), and module (16/16) Metal suites
   pass; most issues below live on paths those suites do not exercise.
 
@@ -14,8 +17,17 @@
 Most of the updated analysis is accurate about *what the code does*, but several
 items are mislabeled as correctness bugs when they are performance-only or
 currently unreachable, a few are wrong, and a few are OpenGL-parity behavior that
-should not be changed. The two genuine output-affecting items are the **variant-9
-batch latch** and the **glyph clip-position transform**.
+should not be changed. The two genuine output-affecting items in the original
+verification are the **variant-9 batch latch** and the **glyph clip-position
+transform**.
+
+A second audit of the minified shader was reviewed on 2026-12-12. It surfaced one
+crash-level issue not in the original list — the unchecked `segIndexMap` access
+under `fc_segHop` — plus a baseline-only stale-gradient bug and several real
+raymarch/variant gaps. It also contained high-severity false positives, notably
+the claimed `[[flat]]` compile error and the claimed `VolumeMapperUniforms`
+layout hazard. The full second-audit disposition is in §5; current source line
+references are used there.
 
 Legend:
 
@@ -85,15 +97,19 @@ batch (`:5961-5968`). `maxSteps` is derived from the box traversal
 termination, so up to 47 samples can composite behind opaque geometry in the
 default variant 9.
 
-Variant 8 is **not** affected: it latches `marchOpaque`/`marchDone` and gates
-accumulation with `suppressAccum` (`:6898-6910`). The analysis's claim that
-variant 8 has "the same issue" is incorrect.
+The variant-8 **batch-8 consume** (variants 6/7 and variant 8 when a non-lean
+feature forces the fallback) is not affected by this specific latch bug: it
+latches `marchOpaque`/`marchDone` and gates accumulation with `suppressAccum`.
+The separate variant-8 **lean unrolled fast path** (`:5953`) has its own,
+different gap — it omits feature/blend-mode guards and has no per-tap exit
+check — recorded in §5.1.
 
-The "outside the volume bounds" half of the claim is also not reachable: the
-batch dispatch requires `i + 48 <= steps` (`:6330`) and `steps` is derived from
-`p.tEnd` (`:4444`), so the batch never steps past the box exit. The real overrun
-is past `tTerminateMax` (depth-occlusion distance) and the opacity latch. This
-is the most important output-affecting item here.
+The `p.tEnd` half of the claim is bounded by `maxSteps`
+(`ceil((p.tEnd - firstT)/stepSize)`, `:4559`), so a 48-wide batch cannot march
+arbitrarily past the box exit. The narrower still-real issue is the CTP exit
+face: the bounds check runs once per batch at `:5377`, while the batch can cross
+`adjTexMin`/`adjTexMax` internally. The original overrun past `tTerminateMax`
+and the opacity latch remains the most important output-affecting item here.
 
 ### 1.6 `fc_segHop` missed gaps — Confirmed, but output-safe
 
@@ -341,7 +357,120 @@ opacity) from MV9/DOEXIT timing (after).
 
 ---
 
+## 5. Second Audit Review (Minified Shader, 2026-12-12)
+
+This section records the review of the follow-up minified-shader audit. Line
+references are to the current 8,658-line `MetalShaders.metal`; host references
+name the file explicitly. The audit was strongest on raymarch edge cases and
+Metal performance, but several “critical” items did not reproduce.
+
+### 5.1 Confirmed, with corrected scope
+
+- **`segIndexMap` null dereference (critical).** `marchVolumeUnified` reads
+  `segIndexMap[0]` under `fc_segHop` at `:5379` without a null check.
+  `marchSegment` (`:6961`) and `fragment_volume_rtt_main` (`:7400`) pass
+  `nullptr`, while the host enables `fc_segHop` globally
+  (`vtkMetalGPUVolumeRayCastMapper.mm:8290`). Guard
+  `segIndexMap != nullptr && segPool != nullptr`. This matches the paused
+  MM_SEG crash class; treat as P0.
+- **Stale independent-component gradients (baseline only).**
+  `compGradReady` is declared outside the march at `:4830` and reused at
+  `:6505`. Independent-component baseline shading therefore reuses the first
+  opaque sample's `compGrad`. MV9 has a per-sample local flag, so default
+  variant 9 is unaffected. Reset per iteration.
+- **`DisablePrefetch` overloaded as a debug probe.** The main and fullscreen
+  entry points return a raw probe slice when it is set (`:7004`, `:7204`),
+  while the march uses it for prefetch pacing (`:4847`). Separate the probe
+  flag or remove the probe.
+- **`mmWarpMin` samples an inactive block texture.** `:5493` does not require
+  `useMinMaxBlocks`/`fc_mmBlocks`. Gate it.
+- **Variant 8 lean fast-path guard is incomplete.** `:5953` checks only
+  minmax/shading/gradop/RTT; crop, mask, blanking, rectilinear, 2D TF,
+  independent components, and non-composite blend modes are not excluded.
+  The lean 8-tap body also lacks per-tap `tEnd`/CTP-exit checks.
+- **Variants 6/7 consumer defects.** `bs[]` prefetch ignores
+  `rectilinearSamplePosition`; `batchAbort` can still enter the `useMinMax`
+  skip and double-advance; `marchDone` does not break the outer `while`
+  (`:6085-6238`). The env-forced variant-8 suite improved from 21 to 14
+  failures after the batch-consumer dedup; the remaining failures are the
+  feature gaps above (crop, rectilinear, independent components, mask,
+  blanking, ghost arrays, sample distance), not new regressions.
+- **Variant 9 per-tap exit behavior.** `MV9_SAMPLE` checks opacity and
+  `tTerminateMax`, but not `p.tEnd` or the CTP bounds for `_idx > 0`
+  (`:5189-5300`). `maxSteps` bounds the total, so this is not arbitrary
+  over-march; the real gap is crossing the CTP exit face inside a batch.
+  Independent components also fetch the scalar in `MV9_FETCH` and then the
+  full texel in `MV9_SAMPLE`, doubling 3D traffic.
+- **`setupVolumeRay` hardening.** The shader loop has no `cp < 8` clamp
+  (`:4057`), though the host already caps `numPlanes` at 8
+  (`vtkMetalGPUVolumeRayCastMapper.mm:7332`). The claimed divide-by-zero is
+  practically unreachable: when `rayDotNormal == 0` and `stopDistance > 0`,
+  `startDistance == stopDistance > 0` and the preceding both-positive return
+  fires. Add the clamp defensively.
+- **Math/edge guards.** Confirmed with the stated caveats:
+  - miter vector is not normalized before clamping and segment connectivity is
+    checked only by cell id: `:1632`, `:1687`;
+  - shaped-point sphere depth denominator and `sqrt` need guards: `:1335`;
+  - `applySurfaceEdges` normalizes potentially zero vectors: `:458`, `:477`;
+  - Phong back-facing headlight clamp and attenuation zero-guard: `:315`
+    (the parallel `viewDir` claim is GL parity per §2.6 and should not be
+    changed);
+  - `fragment_peel` epsilon is `1e-7` on RG32Float: `:2351`;
+  - segment records truncate at 16-bit step counts: `:8128`, `:8176`;
+  - grid-traversal IGN jitter adds an extra `+0.5` while blue-noise does not:
+    `:7683`;
+  - RTT omits the main path's `JitterScale`/camera-inside anchor handling:
+    `:7415`;
+  - OIT resolve floors reveal at `0.01`: `:2463`.
+- **Performance observations (code-confirmed; not individually benchmarked
+  in this pass).** Large geometry arrays use `constant` rather than
+  `const device` (`:543` and peers); point/line depth-writing variants use
+  `[[depth(any)]]` (`:247`); `marchVolumeUnified` has high structural register
+  pressure (`:4414`); some vertex paths still recompute matrices (`:1489`,
+  `:1584`, `:2201`); `volume_compute_minmax` uses normalized `.sample`
+  (`:8305`); `simd_min` runs under divergent raymarch control (`:5513`).
+  These are plausible bottlenecks by inspection, but no dedicated occupancy,
+  bandwidth, or GPU-timeline A/B was run for this audit. Glyph no-depth
+  variants already exist, so the “all glyphs pay” part is stale; the
+  variant-8 suite A/B is the only performance-adjacent measurement recorded
+  here.
+- **Hygiene.** Debug slab/probe returns and `dbgMirror` remain live
+  (`:4699-4740`, `:8034`); `isBlanked` is duplicated at `:5055` and `:6412`;
+  DOEXIT retains compile-time-dead feature blocks; ray setup is repeated
+  across entry points; `vertex_main`/indexed/glyph bind unused `clipPlanes`
+  (`:543`, `:848`, `:2640`); `marchVolume` has a stale `(void)segPool`
+  (`:6866`).
+
+### 5.2 Incorrect or overstated claims
+
+| Claim | Disposition |
+| --- | --- |
+| Missing `[[flat]]` on `PointVertexOut`/`LineVertexOut` is a compile error | **Incorrect.** The library compiles, and a minimal MSL fragment/vertex pair with an unqualified `uint` varying also compiles on this toolchain. `[[flat]]` is strictness/micro-opt, not a current build failure. |
+| `VolumeMapperUniforms` layout is broken; only `NormalComputeUniforms` has asserts | **Incorrect.** The host has `sizeof == 1752` and ~30 `offsetof` asserts at `vtkMetalGPUVolumeRayCastMapper.mm:282-329`; the MSL struct at `:2894` and the host explicit pads agree. Do not “fix” `_padClipping`/`float3` blindly. |
+| OIT resolve roles are swapped relative to McGuire-Bavoil | **Intentional.** The shader stores transmittance in `accum.a` and reads a separate reveal texture; comments and host blend state agree. Only the `0.01` floor is worth revisiting. |
+| Parallel-projection Phong `viewDir`, attenuation zero, `pow(0,0)` | **GL parity.** These match `vtkOpenGLPolyDataMapper` per §2.6; changing them would diverge from VTK GL. Treat as hardening only. |
+| `setupVolumeRay` divides by zero | **Practically unreachable** for the reason in §5.1; keep the clamp as hardening. |
+| `fragment_peel` is broken on RG16Float | **Incorrect.** Peel attachments are RG32Float (`vtkMetalDepthPeeler.mm:95`). The epsilon concern is valid but lower severity. |
+| `[[depth(any)]]` penalizes almost all geometry | **Overstated.** Base surfaces use `fragment_main_nodepth`; glyphs have no-depth variants. Point/line and coincident-offset variants still pay. |
+| OIT/peel ignore `kLightingDisabled` | **Mostly false.** Triangle OIT and peel check the runtime flag; line OIT correctly uses `kSceneFlagLinesUnlit`. The real gap is missed function-constant specialization (`MAX_LIGHTS, -1`) and duplicated shading logic. |
+| Default marcher passes the wrong rectilinear coordinates | **Unproven / pre-existing.** The comment at `:3623` says gradients/masks/crop/min-max intentionally use the proxy position and only the scalar lookup is remapped. `resolveSample` preserves the old baseline split (`evalPoint` for gradients/masks/2D TF, `rectEvalPoint` for the dependent texel); MV9 uses rectified `rPosC`. Needs GL evidence before changing. |
+| Variant 9 marches arbitrarily past `p.tEnd` | **Overstated.** `maxSteps` bounds it; the real per-batch risk is the CTP exit face (see §1.5 and §5.1). |
+
+### 5.3 Updated priority
+
+1. Guard `segIndexMap`/`segPool` (P0 crash).
+2. Fix baseline-independent `compGradReady` per sample.
+3. Per-sample or per-tap exit checks for variant 9; gate variant 8 lean
+   features; repair variant 6/7 batch abort/rectilinear handling.
+4. Separate the `DisablePrefetch` probe; gate `mmWarpMin`.
+5. Apply the low-risk math guards (miter, point depth, edge normalize, Phong
+   backface/attenuation, grid IGN `+0.5`, RTT anchor, segment packing, OIT
+   floor).
+6. Performance/hygiene follow-ups from §5.1.
+
 ## Suggested Priority
+
+> The original verification priority follows. For the second audit, see §5.3.
 
 1. Variant 9 per-sample latch (`tTerminateMax` + `kExitAcc`) — output bug.
 2. Glyph `modelPos` transform for clip planes — output bug.
@@ -356,7 +485,8 @@ opacity) from MV9/DOEXIT timing (after).
 
 ## Coverage Checklist
 
-Every bullet from the reviewed analysis, mapped to its verification section:
+Every bullet from the original reviewed analysis, mapped to its verification
+section. The follow-up minified-shader audit is covered in §5.
 
 | Review item | Section |
 | --- | --- |
@@ -448,8 +578,19 @@ Items marked **GL parity** were intentionally left matching
   `VTK_METAL_TEST_MM_SEG=1` and was reverted).
 - §4.2 compile-time gating of the pure-debug flag fields.
 - §4.3 debug early returns (dead-code-eliminated in normal pipelines).
-- §4.6 remaining dedup: converge the four raymarch drivers on `MV9_SAMPLE`
-  (and remove the confirmed-but-unreachable duplicate `else if`).
+- §4.6 remaining dedup: the four scalar raymarch drivers now share
+  `resolveSample`/`compositeSample`; the independent-components path and the
+  lean variant-8 fast path remain separate. The confirmed-but-unreachable
+  duplicate `else if` in the composite body is still present.
+- §5.1 second-audit items not yet applied: `segIndexMap` null guard, baseline
+  `compGradReady` reset, `DisablePrefetch` probe separation, `mmWarpMin`
+  gating, variant-8 lean feature guard, variant 6/7 abort/rectilinear repair,
+  variant 9 per-tap CTP checks, and the math/edge guards listed there.
+- §5.1 performance/hygiene items: `constant` vs `const device` geometry
+  bindings, point/line depth-output reduction, remaining per-vertex matrix
+  multiplies, normalized min-max sampling, divergent `simd_min`, debug-path
+  gating, duplicated blanking, DOEXIT dead branches, and unused vertex
+  `clipPlanes` bindings.
 
 ## Test-Coverage Gaps
 
@@ -471,3 +612,16 @@ The suites pass, but these applied fixes are not directly exercised:
   compile-checked only; those paths are env-gated/paused.
 - §2.9 low-shininess volume specular.
 - §3.2 gradient opacity + shading + `ComputeNormalFromOpacity` combinations.
+- §5.1 `fc_segHop` on RTT/fullscreen/selection/grid entry points (currently
+  crashes or is env-paused).
+- §5.1 baseline independent-components shading across multiple ray steps
+  (`compGradReady` reset).
+- §5.1 variant-8 lean path with crop/mask/blanking/rectilinear/2D TF/independent
+  components/non-composite blend modes, and a batch crossing the CTP exit face.
+- §5.1 variant 6/7 rectilinear prefetch, `batchAbort` double-advance, and
+  `marchDone` early-exit.
+- §5.1 `mmWarpMin` with block min-max disabled.
+- §5.1 miter hairpin/disconnected-segment joins, shaped-point large-sphere
+  depth, zero-normal edge shading, Phong backface/attenuation, and OIT
+  very-low-opacity resolve.
+- §5.1 grid-traversal IGN-jitter phase parity with the blue-noise path.
