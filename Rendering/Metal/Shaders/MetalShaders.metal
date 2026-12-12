@@ -634,22 +634,35 @@ vertex VertexOut vertex_main_indexed(uint vertex_id [[vertex_id]],
   }
   if (kHasEdgeFlags)
   {
-    out.edgeFlags = eflags[vertex_id];
+    // ePos0/1/2 and edgeFlags are flat, so the fragment consumes only the
+    // provoking vertex (the first corner of each non-indexed triangle). Compute
+    // the triangle's window-space corners there; the other two corners write
+    // defaults that flat interpolation discards.
+    if ((vertex_id % 3u) == 0u)
+    {
+      out.edgeFlags = eflags[vertex_id];
 
-    // Window-space positions of the triangle's 3 corners, for the surface-edge
-    // distance field. Record layout: 3 consecutive float3 per corner record
-    // (corner 0/1/2 object positions), replicated for each of the 3 corners.
-    // All 3 corners emit identical values, so interpolation is exact.
-    float2 eW[3];
-    const float4x4 mvp = scene.projectionMatrix * scene.viewMatrix * scene.modelMatrix;
-    for (int j = 0; j < 3; ++j) {
-      float4 clip = mvp * float4(float3(triPos[vertex_id * 3 + j]), 1.0);
-      float2 ndc = clip.xy / safeProjectedW(clip.w);
-      eW[j] = scene.viewport.zw * (0.5 * ndc + 0.5);   // y-up window coords
+      // Window-space positions of the triangle's 3 corners, for the surface-edge
+      // distance field. Record layout: 3 consecutive float3 per corner record
+      // (corner 0/1/2 object positions), replicated for each of the 3 corners.
+      float2 eW[3];
+      const float4x4 mvp = scene.projectionMatrix * scene.viewMatrix * scene.modelMatrix;
+      for (int j = 0; j < 3; ++j) {
+        float4 clip = mvp * float4(float3(triPos[vertex_id * 3 + j]), 1.0);
+        float2 ndc = clip.xy / safeProjectedW(clip.w);
+        eW[j] = scene.viewport.zw * (0.5 * ndc + 0.5);   // y-up window coords
+      }
+      out.ePos0 = eW[0];
+      out.ePos1 = eW[1];
+      out.ePos2 = eW[2];
     }
-    out.ePos0 = eW[0];
-    out.ePos1 = eW[1];
-    out.ePos2 = eW[2];
+    else
+    {
+      out.edgeFlags = 0u;
+      out.ePos0 = float2(0.0);
+      out.ePos1 = float2(0.0);
+      out.ePos2 = float2(0.0);
+    }
   }
   else
   {

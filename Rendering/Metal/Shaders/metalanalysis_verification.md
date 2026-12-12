@@ -406,7 +406,9 @@ Applied in this branch:
   scalar/density gradient between gradient opacity and shading in both MV9
   composite macros; default pipelines dead-strip the 48/32-wide rungs unless
   `fc_fragBatch` selects them), §3.5 (precomputed MVPs, unused point varyings
-  removed, O(1) fan boundary test), §3.4 (the 4 KB `kBlueNoise64` constant
+  removed, O(1) fan boundary test; indexed-edge corners now compute
+  window positions only on the provoking vertex and read `triPos` once per
+  triangle), §3.4 (the 4 KB `kBlueNoise64` constant
   array is replaced by one shared 64x64 R8Unorm texture; both the default
   per-pixel and `VTK_METAL_TEST_JITTER_BLOCKFIELD` stretched-block paths
   render).
@@ -429,7 +431,6 @@ Items marked **GL parity** were intentionally left matching
   Metal benchmark).
 - §3.3 SIMD-group atomics (paused: the earlier SIMD experiment crashed under
   `VTK_METAL_TEST_MM_SEG=1` and was reverted).
-- §3.5 reducing the three `triPos` reads per indexed-edge vertex.
 - §4.2 compile-time gating of the pure-debug flag fields.
 - §4.3 debug early returns (dead-code-eliminated in normal pipelines).
 - §4.6 deduplicating the four raymarch loops and the unconfirmed
