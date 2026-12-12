@@ -160,7 +160,8 @@ Phase-1 checks executed. New facts that change the picture:
 `vtkVolumeShaderComposer.h`; harness GL identical). The harness's earlier
 "block-constant 32 px" reading was an arithmetic slip.
 
-`VTK_METAL_TEST_JITTER_PARITY=1` does **NOT** reproduce GL's field: it
+`VTK_METAL_TEST_JITTER_BLOCKFIELD=1` (legacy name
+`VTK_METAL_TEST_JITTER_PARITY`) does **NOT** reproduce GL's field: it
 quantizes the noise to `viewportH/64`-px blocks (32 px at 2048), a *different*
 field that renders with gross 32-px banding GL never shows. The flag is a
 timing-parity hack, not visual parity. **Do not use it for A/B.**
@@ -180,7 +181,7 @@ cost-neutral — but it is NOT the config that matches GL's field.
 | GL (per-pixel blue noise, app native) | 48.78 | 60.67 (52.64 rerun) | +12.0 ms / +24% | — |
 | Metal per-pixel blue noise (`IGN_JITTER=0`) | 43.96 | 68.35 | +24.4 ms / +55% | 1.30 |
 | Metal per-pixel IGN (bench default) | 43.96 | 69.87 | +25.9 ms / +59% | 1.30 |
-| Metal GL-parity 32-px block (`JITTER_PARITY=1`) | 43.96 | 44.34 | +0.4 ms / +1% | 0.84 |
+| Metal stretched 32-px block field (`JITTER_BLOCKFIELD=1`) | 43.96 | 44.34 | +0.4 ms / +1% | 0.84 |
 
 Visual parity (GL vs Metal per-pixel blue noise): mean abs diff 0.064/255,
 9.5% of pixels differ, max 122 — the renders are equivalent.
@@ -221,8 +222,8 @@ VTK_METAL_TEST_JITTER=1 VTK_METAL_TEST_IGN_JITTER=0 \
   --frames 30 --reps 1 --size 2048x2048
 ```
 
-Do NOT set `VTK_METAL_TEST_JITTER_PARITY` (block-quantized; gross, not
-GL-parity). Do NOT leave `IGN_JITTER` unset (forces IGN).
+Do NOT set `VTK_METAL_TEST_JITTER_BLOCKFIELD` (block-quantized; gross, not
+GL-parity; legacy `VTK_METAL_TEST_JITTER_PARITY` alias). Do NOT leave `IGN_JITTER` unset (forces IGN).
 
 ### 6.6 Next
 
@@ -3857,7 +3858,7 @@ alternated passes, discard runs whose mean samples move; record
 battery/AC state + top background processes with every anchor table;
 never compare absolutes across sessions — re-measure both arms
 interleaved; mm-vs-raw verdicts ONLY at equal MARCH_CAP (cross-cap
-comparisons fake verdicts, §37.11); do not set JITTER_PARITY (banned,
+comparisons fake verdicts, §37.11); do not set JITTER_BLOCKFIELD (banned,
 §6.1); leaving IGN_JITTER unset forces IGN (state it explicitly).
 
 ## 38. Structural A/B round: slabs, depth-axis policy, TF-adaptive exit (2026-08-24)

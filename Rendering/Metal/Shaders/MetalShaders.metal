@@ -3241,29 +3241,23 @@ inline float sampleBlueNoiseTile(texture2d<float> blueNoiseTexture, int2 t) {
 
 inline float sampleJitterNoise(texture2d<float> blueNoiseTexture,
                                float2 st, float viewportH, float blockSize) {
-  // GL-parity block sampling (2026-08-19): GL samples the 64x64 tile at
-  // gl_FragCoord.xy/64 with NEAREST, i.e. the jitter is constant over
-  // texel-sized blocks (viewportH/64 px). The per-pixel form scatters SIMT
-  // lanes (~+60% harness at 2048/SD4) while the GL-parity block form is
-  // ~free (+4-5%) and reproduces GL's field exactly. Selected by the CPU
-  // with nSize = 0 (VTK_METAL_TEST_JITTER_PARITY).
+  // Stretched block-field jitter (VTK_METAL_TEST_JITTER_BLOCKFIELD=1, nSize 0):
+  // the 64x64 tile is stretched over viewportH/64-px blocks. This is a timing
+  // experiment, NOT GL parity; GL samples per-pixel at gl_FragCoord.xy/64,
+  // which is the default blockSize=1 path below. The legacy
+  // VTK_METAL_TEST_JITTER_PARITY name is accepted as a deprecated alias.
   if (blockSize < 0.5f)
   {
-    // GL-parity block sampling (2026-08-19): GL samples the 64x64 tile at
-    // gl_FragCoord.xy/64 with NEAREST, i.e. the jitter is constant over
-    // texel-sized blocks (viewportH/64 px). The per-pixel form scatters SIMT
-    // lanes (~+60% harness at 2048/SD4) while the GL-parity block form is
-    // ~free (+4-5%) and reproduces GL's field exactly. Selected by the CPU
-    // with nSize = 0 (VTK_METAL_TEST_JITTER_PARITY).
     float texel = viewportH / 64.0f;
     int2 t = int2(floor(st.x / texel), floor((st.y - viewportH) / texel)) & 63;
     return sampleBlueNoiseTile(blueNoiseTexture, t);
   }
-  // Block-coherent sampling (2026-08-18): quantize the pixel coordinate to
-  // the jitter block cell so adjacent pixels march in lockstep (per-pixel
-  // jitter scatters warps and costs ~+57% on the raw path; block4 brings it
-  // to GL's +27% level). blockSize 1 = legacy per-pixel (bit-identical).
-  // NOTE: never divide by the raw blockSize — nSize 0 (GL-parity above)
+  // Block-coherent sampling (default blockSize 1 = per-pixel): quantize the
+  // pixel coordinate to the jitter block cell so adjacent pixels march in
+  // lockstep. Per-pixel jitter scatters warps and costs ~+57% on the raw path;
+  // block4 brings it to GL's +27% level. blockSize 1 is per-pixel and matches
+  // GL's field.
+  // NOTE: never divide by the raw blockSize — nSize 0 (block field above)
   // would make this div-by-zero NaN and trap the shader under fast-math
   // speculation (the black-render bug, 2026-08-19).
   float bs = max(blockSize, 1.0f);
@@ -3277,7 +3271,7 @@ inline float sampleJitterNoise(texture2d<float> blueNoiseTexture,
 // no sin-hash streaks, no texture required. Selected per-render via
 // volumeUniforms.useIGNJitter; the default stays on the GL-parity blue noise.
 inline float sampleIGNJitter(float2 st, float blockSize) {
-  // Never divide by the raw blockSize: nSize 0 (GL-parity) would make this
+  // Never divide by the raw blockSize: nSize 0 (block field) would make this
   // div-by-zero NaN (fast-math) and kill the march (2026-08-19).
   blockSize = max(blockSize, 1.0f);
   float2 blockCenter = floor(st / blockSize) * blockSize + 0.5f * blockSize;

@@ -3,6 +3,12 @@ JITTER PENALTY — METAL vs GL: VERBATIM EVIDENCE EXPORT
 ================================================================================
 Generated 2026-08-19 from the working tree at Rendering/Metal.
 
+CORRECTION 2026-12: sections A1/A9 call an experimental viewport-stretched
+block field the "production default" and "EXACTLY GL's field". Both statements
+are wrong. GL and the default Metal path are per-pixel; the stretched block
+field is selected only by VTK_METAL_TEST_JITTER_BLOCKFIELD=1 (legacy
+VTK_METAL_TEST_JITTER_PARITY alias). See HARNESS_VS_APP_GAP.md §6.1.
+
 Layout:
   A. Metal backend — jitter path in shader and mapper
   B. GL backend — jitter path in shader composer and render window

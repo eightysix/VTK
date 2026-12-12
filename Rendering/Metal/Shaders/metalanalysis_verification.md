@@ -262,8 +262,9 @@ count). SIMD-group prefix-sum + one atomic per group is applicable; the same
 
 Dynamic indexing into a 4 KB `constant` array (`:3470`, `:3482`) is a legitimate
 perf concern; a 64x64 R8 texture with repeat/nearest is the standard fix. The
-claimed `blockSize < 0.5` stretching bug is **not** a bug: it is the documented
-GL-parity block sampling (`:3442-3467`).
+claimed `blockSize < 0.5` stretching "bug" is a deliberate stretched
+block-field timing mode, not GL parity: GL samples per-pixel, and the default
+`JitterBlockSize=1` path matches it.
 
 ### 3.5 Redundant matrix multiplies / unused varyings — Confirmed (performance)
 
@@ -407,7 +408,8 @@ Applied in this branch:
   `fc_fragBatch` selects them), §3.5 (precomputed MVPs, unused point varyings
   removed, O(1) fan boundary test), §3.4 (the 4 KB `kBlueNoise64` constant
   array is replaced by one shared 64x64 R8Unorm texture; both the default
-  block-jitter and `VTK_METAL_TEST_JITTER_PARITY` paths render).
+  per-pixel and `VTK_METAL_TEST_JITTER_BLOCKFIELD` stretched-block paths
+  render).
 - Hygiene: §4.1 (`offsetof` asserts for the promoted flag fields), §4.2
   (`_padCropFlags` slots promoted to named fields with unchanged offsets),
   §4.4 (`[[flat]]` on triangle-invariant varyings), §4.5 (pick IDs initialized
@@ -444,9 +446,10 @@ The suites pass, but these applied fixes are not directly exercised:
 - §2.6 primitives crossing the camera plane and zero-derivative line fragments.
 - §3.2 occupancy/FPS effect of compiling out the 48/32 MV9 rungs.
 - §3.4 jitter parity is covered by the volume image suite in both default
-  block and `VTK_METAL_TEST_JITTER_PARITY` modes; the latter still has the
-  historical `CameraInsideNonUniformScaleTransform` near-miss (0.0593 in
-  `Rendering/Metal/Testing/failures.txt`), not a texture-path regression.
+  per-pixel and `VTK_METAL_TEST_JITTER_BLOCKFIELD` stretched-block modes; the
+  latter still has the historical `CameraInsideNonUniformScaleTransform`
+  near-miss (0.0593 in `Rendering/Metal/Testing/failures.txt`) because it
+  changes the jitter field, not because of the texture path.
   The grid-traversal (texture 15) and MM_SEG synth (texture 7) bindings are
   compile-checked only; those paths are env-gated/paused.
 - §2.9 low-shininess volume specular.

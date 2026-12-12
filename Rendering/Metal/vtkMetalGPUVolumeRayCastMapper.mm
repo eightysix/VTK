@@ -9487,12 +9487,18 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
   uniforms.UseJittering = this->GetUseJittering() ? 1.0f : 0.0f;
   uniforms.UseIGNJitter = this->GetUseIGNJitter() ? 1.0f : 0.0f;
   uniforms.JitterBlockSize = static_cast<float>(this->GetJitterBlockSize());
-  // GL-parity jitter (VTK_METAL_TEST_JITTER_PARITY=1): sample the blue-noise
-  // tile at gl_FragCoord.xy/64 like GL (block = viewport/64 px) instead of
-  // per-pixel. Reproduces GL's jitter field exactly and keeps SIMT lanes in
-  // lockstep (~+4-5% harness at 2048/SD4 vs +60% per-pixel). nSize 0 selects
-  // the shader's parity branch (MetalShaders.metal sampleJitterNoise).
-  if (const char* parity = std::getenv("VTK_METAL_TEST_JITTER_PARITY"); parity && std::atoi(parity) != 0)
+  // Stretched block-field jitter (VTK_METAL_TEST_JITTER_BLOCKFIELD=1): stretch
+  // the 64x64 tile over viewportH/64-px blocks (nSize 0). This is a timing
+  // experiment, NOT GL parity: GL samples the tile per-pixel at
+  // gl_FragCoord.xy/64, which is the default JitterBlockSize=1 path. The old
+  // VTK_METAL_TEST_JITTER_PARITY name is accepted as a deprecated alias.
+  const char* jitterBlockField =
+    std::getenv("VTK_METAL_TEST_JITTER_BLOCKFIELD");
+  if (!jitterBlockField)
+  {
+    jitterBlockField = std::getenv("VTK_METAL_TEST_JITTER_PARITY");
+  }
+  if (jitterBlockField && std::atoi(jitterBlockField) != 0)
   {
     const char* bsEnv = std::getenv("VTK_METAL_TEST_JITTER_BLOCK_SIZE");
     uniforms.JitterBlockSize = bsEnv ? static_cast<float>(std::atof(bsEnv)) : 0.0f;

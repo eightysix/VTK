@@ -3,7 +3,7 @@ GL JITTER PATH DUMP — app GL vs harness GL vs app Metal
 2026-08-20. Purpose: pin why app GL jitter is ~+12 ms while harness GL is ~+25 ms
 (Metal already matches at ~+25 ms). Target config (visual parity): per-pixel
 blue noise on both backends (app GL native; Metal with VTK_METAL_TEST_IGN_JITTER=0,
-NO VTK_METAL_TEST_JITTER_PARITY).
+NO VTK_METAL_TEST_JITTER_BLOCKFIELD).
 
 Sections:
   1. Harness GL fragment shader  (jitter_gap_repro/jitter_gap_repro.mm)
@@ -335,9 +335,9 @@ File: Rendering/Metal/Shaders/MetalShaders.metal
 --- sampleJitterNoise (lines 3322-3352) ---
 inline float sampleJitterNoise(float2 st, float viewportH, float blockSize) {
   if (blockSize < 0.5f) {
-    // GL-parity block sampling: jitter constant over viewportH/64 px blocks
-    // (selected by CPU via VTK_METAL_TEST_JITTER_PARITY; NOTE this is NOT what
-    // GL does — GL is per-pixel; the block field is a different (gross) look).
+    // Stretched block-field sampling: jitter constant over viewportH/64 px
+    // blocks (selected via VTK_METAL_TEST_JITTER_BLOCKFIELD; NOTE this is NOT
+    // what GL does — GL is per-pixel; the block field is a different look).
     float texel = viewportH / 64.0f;                       // 32 px at 2048
     int2 t = int2(floor(st.x / texel), floor((st.y - viewportH) / texel)) & 63;
     return float(kBlueNoise64[t.y * 64 + t.x]) / 255.0f;
@@ -394,7 +394,7 @@ File: Rendering/Metal/vtkMetalGPUVolumeRayCastMapper.mm
   uniforms.UseJittering  = GetUseJittering() ? 1.0f : 0.0f;
   uniforms.UseIGNJitter  = GetUseIGNJitter() ? 1.0f : 0.0f;
   uniforms.JitterBlockSize = GetJitterBlockSize();   // default 1 (per-pixel)
-  if (getenv("VTK_METAL_TEST_JITTER_PARITY"))        // -> 0.0f (block field) or JITTER_BLOCK_SIZE
+  if (getenv("VTK_METAL_TEST_JITTER_BLOCKFIELD"))    // -> 0.0f (block field) or JITTER_BLOCK_SIZE
     uniforms.JitterBlockSize = ...;
 --- defaults (vtkMetalGPUVolumeRayCastMapper.h lines 353-356) ---
   bool UseIGNJitter = false;  int JitterBlockSize = 1;   // default = per-pixel blue noise
@@ -411,7 +411,7 @@ File: Rendering/Metal/Testing/Cxx/TestMetalScenes.h (lines 1224-1253) — bench 
   => App bench A/B (JITTER=1, no IGN override) compares GL per-pixel blue-noise
      vs Metal per-pixel IGN. Both per-pixel scattered -> same cost class.
   => Target config for visual parity: VTK_METAL_TEST_IGN_JITTER=0 (Metal per-pixel
-     blue noise), NO VTK_METAL_TEST_JITTER_PARITY.
+     blue noise), NO VTK_METAL_TEST_JITTER_BLOCKFIELD.
 
 ================================================================================
 5. NOISE TILE BUILD
@@ -451,7 +451,7 @@ SESSION MEASUREMENTS (2026-08-20, battery, 2048/SD4, 30 frames)
   GL  j0 48.78  j1 60.67 (rerun 52.64)   jitter +11.9 ms (+24%) [GL run-to-run ~+/-15%]
   MTL j0 43.96  j1 IGN-per-pixel 69.87   jitter +25.9 ms (+59%)
   MTL j1 blue-per-pixel (IGN=0) 68.35    jitter +24.4 ms (+55%)
-  MTL j1 GL-parity 32px block 44.34      jitter +0.4 ms (+1%)  [NOT visually GL; gross banding]
+  MTL j1 stretched 32px block 44.34      jitter +0.4 ms (+1%)  [NOT visually GL; gross banding]
   M/GL j1: 1.30 (per-pixel blue/IGN both), 0.84 (32px block)
   Visual parity GL vs MTL per-pixel blue: mean abs diff 0.064/255, 9.5% px differ, max 122.
 ================================================================================

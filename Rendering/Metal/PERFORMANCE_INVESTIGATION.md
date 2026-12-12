@@ -1550,17 +1550,18 @@ hides the lane divergence — no single feature is the absorber. The app GL's
 DICOM cost (+27% vs the noise cell's +6.5%) is the real-scene divergence
 (alpha-breaks scatter lane exits more than uniform noise).
 
-### 22.7 GL-parity jitter is implemented, correct, and NOT the DICOM lever (2026-08-19)
+### 22.7 Stretched block-field jitter is a timing probe, not GL parity (2026-08-19; corrected 2026-12)
 
-The 2026-08-18 harness finding that GL's jitter is *block-coherent* (GL samples
-the 64x64 tile at `gl_FragCoord.xy/64` with NEAREST → texel-sized blocks,
-32 px @2048, 8 px @512 — not per-pixel) led to a GL-exact parity mode:
-`sampleJitterNoise` gains a `blockSize < 0.5` branch (texel = viewportH/64,
-index = `floor(st/texel) & 63`), selected by the CPU via
-`VTK_METAL_TEST_JITTER_PARITY=1` → `uniforms.JitterBlockSize = 0` (the mapper
-env hook also accepts `VTK_METAL_TEST_JITTER_BLOCK_SIZE` for any block size).
-The parity field is GL-exact by construction (same tile, same blocks, same
-flips).
+**Correction:** the 2026-08-18 reading that GL's jitter is block-coherent was
+an arithmetic slip. GL divides `gl_FragCoord.xy` by the 64-px texture size, so
+its field is per-pixel; the default `JitterBlockSize=1` path matches it. The
+`blockSize < 0.5` branch (texel = viewportH/64,
+index = `floor(st/texel) & 63`) stretches the tile over viewportH/64-px blocks,
+a different (gross-banding) field used only as a timing experiment. It is
+selected by `VTK_METAL_TEST_JITTER_BLOCKFIELD=1` (legacy
+`VTK_METAL_TEST_JITTER_PARITY` alias) → `uniforms.JitterBlockSize = 0`; the
+mapper env hook also accepts `VTK_METAL_TEST_JITTER_BLOCK_SIZE`. Do not use it
+for visual A/B (see `PerformanceInvestigation/HARNESS_VS_APP_GAP.md` §6.1).
 
 Harness (gradient data, 2048/SD4): block32 ≈ per-pixel (+51% vs +52% — the
 2026-08-18 +4-5% was noise-data only). App (DICOM, 2048/SD4, raw single-pass,
@@ -1591,13 +1592,14 @@ exact app parity index, for harness A/B).
 
 Raw single-pass 2048/SD4 j1 stays 1.36-1.42x (j0 1.03-1.08x). Mechanism
 refined: the DICOM jitter cost is the lattice-shift termination spread (data-
-dependent; the noise-cell cost is pure lane divergence and is fully cured by
-the GL-parity field). Per the user's direction (2026-08-19) the hunt
-continues; the parity lever, the predicated march (`MARCH_STEPS`), and the
-smooth-field lever all fail on DICOM. The only verified way to soften the
-DICOM jitter cost remains the slab path (+34% on slabs8 vs +62% single) and
-the minmax path. Metal jitter defaults are unaffected: blue-noise tile
-per-pixel (default), GL-parity only via `VTK_METAL_TEST_JITTER_PARITY=1`.
+dependent; the noise-cell cost is pure lane divergence and is reduced by
+block-constant fields, which are not GL-exact). Per the user's direction
+(2026-08-19) the hunt continues; the stretched-block lever, the predicated
+march (`MARCH_STEPS`), and the smooth-field lever all fail on DICOM. The only
+verified way to soften the DICOM jitter cost remains the slab path (+34% on
+slabs8 vs +62% single) and the minmax path. Metal jitter defaults are
+unaffected: blue-noise tile per-pixel (default), stretched block field only via
+`VTK_METAL_TEST_JITTER_BLOCKFIELD=1`.
 
 ### 22.9 The GL-vs-Metal gap is now reproducible in the minimal harness (2026-08-19)
 
