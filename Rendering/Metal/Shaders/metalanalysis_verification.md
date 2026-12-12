@@ -405,7 +405,9 @@ Applied in this branch:
   scalar/density gradient between gradient opacity and shading in both MV9
   composite macros; default pipelines dead-strip the 48/32-wide rungs unless
   `fc_fragBatch` selects them), §3.5 (precomputed MVPs, unused point varyings
-  removed, O(1) fan boundary test).
+  removed, O(1) fan boundary test), §3.4 (the 4 KB `kBlueNoise64` constant
+  array is replaced by one shared 64x64 R8Unorm texture; both the default
+  block-jitter and `VTK_METAL_TEST_JITTER_PARITY` paths render).
 - Hygiene: §4.1 (`offsetof` asserts for the promoted flag fields), §4.2
   (`_padCropFlags` slots promoted to named fields with unchanged offsets),
   §4.4 (`[[flat]]` on triangle-invariant varyings), §4.5 (pick IDs initialized
@@ -423,8 +425,6 @@ Items marked **GL parity** were intentionally left matching
   Metal benchmark).
 - §3.3 SIMD-group atomics (paused: the earlier SIMD experiment crashed under
   `VTK_METAL_TEST_MM_SEG=1` and was reverted).
-- §3.4 blue-noise `constant` array -> R8 texture (correctness-neutral
-  micro-optimization; current array is bit-exact with GL).
 - §3.5 reducing the three `triPos` reads per indexed-edge vertex.
 - §4.1 asserts for the remaining uniform structs.
 - §4.2 compile-time gating of the pure-debug flag fields.
@@ -443,5 +443,11 @@ The suites pass, but these applied fixes are not directly exercised:
 - §2.8 parallel projection combined with clipping in the RTT path.
 - §2.6 primitives crossing the camera plane and zero-derivative line fragments.
 - §3.2 occupancy/FPS effect of compiling out the 48/32 MV9 rungs.
+- §3.4 jitter parity is covered by the volume image suite in both default
+  block and `VTK_METAL_TEST_JITTER_PARITY` modes; the latter still has the
+  historical `CameraInsideNonUniformScaleTransform` near-miss (0.0593 in
+  `Rendering/Metal/Testing/failures.txt`), not a texture-path regression.
+  The grid-traversal (texture 15) and MM_SEG synth (texture 7) bindings are
+  compile-checked only; those paths are env-gated/paused.
 - §2.9 low-shininess volume specular.
 - §3.2 gradient opacity + shading + `ComputeNormalFromOpacity` combinations.

@@ -1,9 +1,8 @@
 // 64x64 blue-noise luminance tile, 8 bits per texel, row-major.
-// Byte values match kBlueNoise64 in MetalShaders.metal (both decoded from the
-// same source as the OpenGL BlueNoiseTexture64x64 tile; verified 0/4096
-// mismatches against vtkJPEGReader's decode). Used to build the
-// GL-composer noise texture sampled at gl_FragCoord.xy/64 with NEAREST+REPEAT
-// (production default; see MetalShaders.metal sampleJitterNoise).
+// Decoded from the same source as the OpenGL BlueNoiseTexture64x64 tile;
+// verified 0/4096 mismatches against vtkJPEGReader's decode. The volume mapper
+// uploads this as the R8Unorm jitter texture sampled at gl_FragCoord.xy/64 with
+// NEAREST+REPEAT (see MetalShaders.metal sampleJitterNoise).
 static const unsigned char vtkBlueNoise64[4096] = {
    64, 245, 203, 175,  58, 145,  97, 137, 122,  60, 109, 209,  22, 218, 150, 104,
   247,  82, 119, 224,   6,  82, 228, 165,  45, 240, 111,  41, 122,  95, 200,  37,

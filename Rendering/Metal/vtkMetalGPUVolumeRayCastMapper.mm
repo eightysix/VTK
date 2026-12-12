@@ -7,6 +7,7 @@
 #include "vtkMetalRenderer.h"
 #include "vtkMetalCamera.h"
 #include "vtkMetalShaders.h"
+#include "BlueNoise64.h"
 #include "vtkColorTransferFunction.h"
 #include "vtkDataArray.h"
 #include "vtkDataSet.h"
@@ -3804,6 +3805,7 @@ void vtkMetalGPUVolumeRayCastMapper::ReleaseGraphicsResources(vtkWindow* vtkNotU
   ReleaseMetalObject(this->ConvertFloatToHalfPipeline);
   ReleaseMetalObject(this->ConvertUShortToUCharPipeline);
   ReleaseMetalObject(this->DummyDepthTexture);
+  ReleaseMetalObject(this->NoiseTexture);
   ReleaseMetalObject(this->DummyVolumeTexture);
   ReleaseMetalObject(this->DummyMaskTexture);
   ReleaseMetalObject(this->DummyMinMaxTexture);
@@ -7967,6 +7969,26 @@ bool vtkMetalGPUVolumeRayCastMapper::SetupPipeline(void* mtlDeviceVoid, vtkRende
         CreateDummy3DTexture(device, MTLPixelFormatR8Unorm, &zeroByte, sizeof(uint8_t)));
     }
 
+    // 64x64 R8Unorm blue-noise tile (GL parity): the shader samples it at the
+    // same texel coordinates the old constant array indexed. Uploaded once and
+    // shared by every volume pass.
+    if (!this->NoiseTexture)
+    {
+      id<MTLTexture> noiseTex = NewTexture2D(
+        device,
+        MTLPixelFormatR8Unorm,
+        64, 64,
+        MTLTextureUsageShaderRead,
+        MTLStorageModeShared);
+      if (noiseTex)
+      {
+        MTLRegion region = MTLRegionMake2D(0, 0, 64, 64);
+        [noiseTex replaceRegion:region mipmapLevel:0
+          withBytes:vtkBlueNoise64 bytesPerRow:64];
+        AssignMetalObject(this->NoiseTexture, noiseTex);
+      }
+    }
+
     // Create and cache a depth stencil state.
     if (!this->DepthStencilState)
     {
@@ -8554,6 +8576,7 @@ void vtkMetalGPUVolumeRayCastMapper::BindEncoderResources(
   SetFragmentTextureOrFallback(encoder, 12, this->ComponentTransferFunctionTexture1, this->ColorOpacityTexture);
   SetFragmentTextureOrFallback(encoder, 13, this->ComponentTransferFunctionTexture2, this->ColorOpacityTexture);
   SetFragmentTextureOrFallback(encoder, 14, this->ComponentTransferFunctionTexture3, this->ColorOpacityTexture);
+  SetFragmentTextureOrFallback(encoder, 8, this->NoiseTexture, this->ColorOpacityTexture);
 }
 
 //------------------------------------------------------------------------------
@@ -8600,6 +8623,7 @@ void vtkMetalGPUVolumeRayCastMapper::BindFullscreenTextures(
   SetFragmentTextureOrFallback(encoder, 12, this->ComponentTransferFunctionTexture1, this->ColorOpacityTexture);
   SetFragmentTextureOrFallback(encoder, 13, this->ComponentTransferFunctionTexture2, this->ColorOpacityTexture);
   SetFragmentTextureOrFallback(encoder, 14, this->ComponentTransferFunctionTexture3, this->ColorOpacityTexture);
+  SetFragmentTextureOrFallback(encoder, 8, this->NoiseTexture, this->ColorOpacityTexture);
 }
 
 //------------------------------------------------------------------------------
@@ -8615,6 +8639,7 @@ void vtkMetalGPUVolumeRayCastMapper::BindGridTraversalTextures(
     volTexVoid, minMaxTexVoid, normalTexVoid, useDepth, pbd, cullMode);
 
   SetFragmentTextureOrFallback(encoder, 8, this->OccupancyGridTexture, this->DummyVolumeTexture);
+  SetFragmentTextureOrFallback(encoder, 15, this->NoiseTexture, this->ColorOpacityTexture);
 
   id<MTLBuffer> gridBuf = (__bridge id<MTLBuffer>)this->GridTraversalUniformBuffer;
   if (!gridBuf)
@@ -10249,6 +10274,8 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
             ? this->DepthTextureOcclusion : this->DummyDepthTexture) atIndex:5];
         [segEnc setTexture:(__bridge id<MTLTexture>)(this->MinMaxBlockTexture
             ? this->MinMaxBlockTexture : this->DummyMinMaxTexture) atIndex:6];
+        [segEnc setTexture:(__bridge id<MTLTexture>)(this->NoiseTexture
+            ? this->NoiseTexture : this->ColorOpacityTexture) atIndex:7];
         [segEnc setBuffer:(__bridge id<MTLBuffer>)this->SegIndexBuffer
                    offset:0 atIndex:0];
         [segEnc setBuffer:segCntBuf offset:0 atIndex:1];
@@ -10733,6 +10760,8 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
             ? this->DepthTextureOcclusion : this->DummyDepthTexture) atIndex:5];
         [segEnc setTexture:(__bridge id<MTLTexture>)(this->MinMaxBlockTexture
             ? this->MinMaxBlockTexture : this->DummyMinMaxTexture) atIndex:6];
+        [segEnc setTexture:(__bridge id<MTLTexture>)(this->NoiseTexture
+            ? this->NoiseTexture : this->ColorOpacityTexture) atIndex:7];
         [segEnc setBuffer:(__bridge id<MTLBuffer>)this->SegIndexBuffer
                    offset:0 atIndex:0];
         [segEnc setBuffer:segCntBuf offset:0 atIndex:1];
