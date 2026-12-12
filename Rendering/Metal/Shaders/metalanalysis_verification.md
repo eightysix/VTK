@@ -323,10 +323,14 @@ pipelines (e.g. `vtkMetalPolyDataMapper.mm:7513`, `:7631`). Initialize to
 `fragment_peel_init` has unused bindings (`:2316-2330`). `fragment_main_nodepth`
 also declares `coinOffset` (`:810`) that it never uses; `vertex_main*` bind
 several streams that lean pipelines do not consume (not exhaustively audited).
-The claimed "unreachable duplicate `else if`" in `MV9_COMPOSITE` was not
-located; supply a line reference to confirm. The table's broader recommendation
-to deduplicate the four raymarch loops into shared sample/mask/blank/shade/
-composite helpers is a maintainability item not addressed by the shader today.
+The duplicate `else if` is now located: in the composite body, the second
+`else if (opa > 0.0h && maskLabel == 0.0h)` repeats the preceding shading
+condition without the latch term, so it is unreachable (the latch is already
+folded into `skip`). It is harmless and left in place for now. The first dedup
+step is applied: `MV9_COMPOSITE` and `MV9_COMPOSITE_LOOP` now share one
+block-scoped `MV9_SAMPLE(_idx, _scalar)` body (unrolled rungs paste it; the
+shaded 8/16 rungs call it from the rolled loop). The remaining four-driver
+convergence is still open.
 
 ---
 
@@ -418,7 +422,8 @@ Applied in this branch:
   triangle-invariant varyings), §4.5 (pick IDs initialized to zero), §4.6
   (dead `fc_quadGrad`/`PeelUniforms`/unused fragment bindings removed; lean
   surface pipelines now skip the color/UV/cell-ID/scalar-coordinate vertex
-  streams they compile out).
+  streams they compile out; `MV9_COMPOSITE` and `MV9_COMPOSITE_LOOP` now share
+  one `MV9_SAMPLE` body).
 
 Items marked **GL parity** were intentionally left matching
 `vtkOpenGLPolyDataMapper` / `vtkVolumeShaderComposer`.
@@ -433,8 +438,8 @@ Items marked **GL parity** were intentionally left matching
   `VTK_METAL_TEST_MM_SEG=1` and was reverted).
 - §4.2 compile-time gating of the pure-debug flag fields.
 - §4.3 debug early returns (dead-code-eliminated in normal pipelines).
-- §4.6 deduplicating the four raymarch loops and the unconfirmed
-  "duplicate `else if`" claim.
+- §4.6 remaining dedup: converge the four raymarch drivers on `MV9_SAMPLE`
+  (and remove the confirmed-but-unreachable duplicate `else if`).
 
 ## Test-Coverage Gaps
 
