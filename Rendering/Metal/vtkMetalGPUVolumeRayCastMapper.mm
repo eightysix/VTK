@@ -8962,6 +8962,140 @@ void vtkMetalGPUVolumeRayCastMapper::DrawBlocks(
 }
 
 //------------------------------------------------------------------------------
+uint32_t vtkMetalGPUVolumeRayCastMapper::BuildVolumeFeatureMask(
+  const VolumeMapperUniforms& uniforms, uint32_t lightingFeatureBits,
+  bool rectilinear, bool normalTexture, bool renderToImage)
+{
+  uint32_t featureMask = 0;
+  if (uniforms.UseGradientShading > 0.5f)
+    featureMask |= VolumeFeature_Shading;
+  if (uniforms.UseGradientOpacity > 0.5f)
+    featureMask |= VolumeFeature_GradientOpacity;
+  if (uniforms.UseMask > 0.5f)
+    featureMask |= VolumeFeature_Mask;
+  if (uniforms.UseMinMaxAccel > 0.5f)
+    featureMask |= VolumeFeature_MinMax;
+  if (normalTexture)
+    featureMask |= VolumeFeature_NormalTexture;
+  if (uniforms.UseComputeNormalFromOpacity > 0.5f)
+    featureMask |= VolumeFeature_ComputeNormalFromOpacity;
+  if (uniforms.UseLinearVolumeInterpolation > 0.5f)
+    featureMask |= VolumeFeature_LinearInterpolation;
+  featureMask |= BlendModeToFeatureFlag(this->GetBlendMode());
+  if (VolumeFeatureIndependentPath(uniforms, static_cast<int>(featureMask)))
+    featureMask |= VolumeFeature_IndependentComponents;
+  if (uniforms.UseTransfer2D > 0.5f)
+    featureMask |= VolumeFeature_Transfer2D;
+  if (rectilinear)
+    featureMask |= VolumeFeature_Rectilinear;
+  if (uniforms.UseDependentRGBA > 0.5f)
+    featureMask |= VolumeFeature_DependentRGBA;
+  if (uniforms.UseDependentLA > 0.5f)
+    featureMask |= VolumeFeature_DependentLA;
+  featureMask |= lightingFeatureBits;
+  if (renderToImage)
+    featureMask |= VolumeFeature_RenderToImage;
+  if (uniforms.UseCropping > 0.5f)
+    featureMask |= VolumeFeature_Cropping;
+  if (uniforms.UseBlanking > 0.5f)
+    featureMask |= VolumeFeature_Blanking;
+
+  // March-experiment selector (VTK_METAL_TEST_MARCH_VARIANT): encoded into the
+  // feature mask so each experiment gets its own specialized pipeline.
+  if (const int marchVariant = VolumeMarchVariant(); marchVariant != 0)
+  {
+    featureMask |=
+      (static_cast<uint32_t>(marchVariant) & 0xFu) << VolumeFeature_MarchVariantShift;
+  }
+
+  // V31 back-edge exit experiment (VTK_METAL_TEST_DOEXIT).
+  if (VolumeMarchDoExit())
+  {
+    featureMask |= VolumeFeature_MarchDoExit;
+  }
+
+  // RG8 pair-packed slice representation experiment (VTK_METAL_TEST_RG8).
+  if (VolumeRg8PairActive())
+  {
+    featureMask |= VolumeFeature_VolRg8;
+  }
+
+  // Transposed volume representation. Gated on the POLICY result recorded by
+  // this frame's volume upload, not the raw env.
+  if (this->VolumeTextureAxisDepth != 0)
+  {
+    featureMask |= VolumeFeature_VolTransposed;
+  }
+
+  return featureMask;
+}
+
+//------------------------------------------------------------------------------
+void vtkMetalGPUVolumeRayCastMapper::EncodeSegmentBuilder(
+  void* commandBufferVoid, void* uniformBufVoid, void* segCntBufVoid,
+  uint32_t bufIdx, void* atlasAVoid, void* atlasBVoid, void* atlasCVoid,
+  int width, int height, const VolumeMapperUniforms& uniforms)
+{
+  id<MTLCommandBuffer> commandBuffer =
+    (__bridge id<MTLCommandBuffer>)commandBufferVoid;
+  id<MTLBuffer> uniformBuf = (__bridge id<MTLBuffer>)uniformBufVoid;
+  id<MTLBuffer> segCntBuf = (__bridge id<MTLBuffer>)segCntBufVoid;
+  id<MTLTexture> atlasA = (__bridge id<MTLTexture>)atlasAVoid;
+  id<MTLTexture> atlasB = (__bridge id<MTLTexture>)atlasBVoid;
+  id<MTLTexture> atlasC = (__bridge id<MTLTexture>)atlasCVoid;
+
+  PerBlockData segPbd;
+  this->BuildPerBlockData(segPbd, &uniforms);
+  // x=width y=height z=poolCapWords w=maxGaps (< shader's gaps[64])
+  uint32_t segMeta[4] = { static_cast<uint32_t>(width),
+                          static_cast<uint32_t>(height),
+                          static_cast<uint32_t>(this->SegPoolCapWords),
+                          16u };  // maxGaps == builder register capacity
+  id<MTLComputeCommandEncoder> segEnc =
+    [commandBuffer computeCommandEncoder];
+  [segEnc setComputePipelineState:(__bridge id<MTLComputePipelineState>)
+    this->SegBuildComputePipeline];
+  [segEnc setTexture:atlasA atIndex:0];
+  [segEnc setTexture:atlasB atIndex:1];
+  [segEnc setTexture:(__bridge id<MTLTexture>)this->MinMaxTexture atIndex:2];
+  [segEnc setTexture:atlasC atIndex:3];
+  // §38.17: the builder gained synth-input bindings; atlas-input sites
+  // pass flags bit0 = 0.
+  [segEnc setTexture:(__bridge id<MTLTexture>)this->VolumeTexture atIndex:4];
+  [segEnc setTexture:(__bridge id<MTLTexture>)(this->DepthTextureOcclusion
+      ? this->DepthTextureOcclusion : this->DummyDepthTexture) atIndex:5];
+  [segEnc setTexture:(__bridge id<MTLTexture>)(this->MinMaxBlockTexture
+      ? this->MinMaxBlockTexture : this->DummyMinMaxTexture) atIndex:6];
+  [segEnc setTexture:(__bridge id<MTLTexture>)(this->NoiseTexture
+      ? this->NoiseTexture : this->ColorOpacityTexture) atIndex:7];
+  [segEnc setBuffer:(__bridge id<MTLBuffer>)this->SegIndexBuffer
+             offset:0 atIndex:0];
+  [segEnc setBuffer:segCntBuf offset:(NSUInteger)bufIdx * 256 atIndex:1];
+  [segEnc setBuffer:(__bridge id<MTLBuffer>)this->SegPoolBuffer
+             offset:0 atIndex:2];
+  [segEnc setBytes:&segMeta length:sizeof(segMeta) atIndex:3];
+  [segEnc setBytes:&segPbd length:sizeof(segPbd) atIndex:4];
+  [segEnc setBuffer:(__bridge id<MTLBuffer>)this->DummyRectCoordsBuffer
+             offset:0 atIndex:7];
+  {
+    uint32_t buildFlagsRtt = 0u;
+    [segEnc setBytes:&buildFlagsRtt length:sizeof(buildFlagsRtt) atIndex:6];
+  }
+  [segEnc setBuffer:uniformBuf offset:0 atIndex:5];
+
+  // Clamp the 8x8 tile against the builder pipeline's actual limit.
+  const NSUInteger mtt = [this->SegBuildComputePipeline maxTotalThreadsPerThreadgroup];
+  const NSUInteger tgx = mtt >= 64 ? 8 : (mtt >= 16 ? 4 : (mtt >= 4 ? 2 : 1));
+  const NSUInteger tgy = tgx;
+  MTLSize segTg = MTLSizeMake(tgx, tgy, 1);
+  MTLSize segGroups = MTLSizeMake(
+    (static_cast<NSUInteger>(width) + tgx - 1) / tgx,
+    (static_cast<NSUInteger>(height) + tgy - 1) / tgy, 1);
+  [segEnc dispatchThreadgroups:segGroups threadsPerThreadgroup:segTg];
+  [segEnc endEncoding];
+}
+
+//------------------------------------------------------------------------------
 void vtkMetalGPUVolumeRayCastMapper::DrawBlocksFullscreen(
   void* encoderVoid, void* uniformBufVoid, vtkRenderer* ren,
   vtkVolume* vtkNotUsed(vol),
@@ -8979,70 +9113,11 @@ void vtkMetalGPUVolumeRayCastMapper::DrawBlocksFullscreen(
         : static_cast<uint32_t>(VolumePipelineType::FullscreenDirect))
     : static_cast<uint32_t>(VolumePipelineType::FullscreenOffscreen);
 
-  int featureMask = 0;
-  if (uniforms->UseGradientShading > 0.5f)
-    featureMask |= VolumeFeature_Shading;
-  if (uniforms->UseGradientOpacity > 0.5f)
-    featureMask |= VolumeFeature_GradientOpacity;
-  if (uniforms->UseMask > 0.5f)
-    featureMask |= VolumeFeature_Mask;
-  if (uniforms->UseMinMaxAccel > 0.5f)
-    featureMask |= VolumeFeature_MinMax;
-  if (uniforms->UseNormalTexture > 0.5f)
-    featureMask |= VolumeFeature_NormalTexture;
-  if (uniforms->UseComputeNormalFromOpacity > 0.5f)
-    featureMask |= VolumeFeature_ComputeNormalFromOpacity;
-  if (uniforms->UseLinearVolumeInterpolation > 0.5f)
-    featureMask |= VolumeFeature_LinearInterpolation;
-  featureMask |= BlendModeToFeatureFlag(this->GetBlendMode());
-  if (VolumeFeatureIndependentPath(*uniforms, featureMask))
-    featureMask |= VolumeFeature_IndependentComponents;
-  if (uniforms->UseTransfer2D > 0.5f)
-    featureMask |= VolumeFeature_Transfer2D;
-  if (uniforms->UseRectilinear > 0.5f)
-    featureMask |= VolumeFeature_Rectilinear;
-  if (uniforms->UseDependentRGBA > 0.5f)
-    featureMask |= VolumeFeature_DependentRGBA;
-  if (uniforms->UseDependentLA > 0.5f)
-    featureMask |= VolumeFeature_DependentLA;
-  featureMask |= lightingFeatureBits;
-  if (uniforms->UseCropping > 0.5f)
-    featureMask |= VolumeFeature_Cropping;
-  if (uniforms->UseBlanking > 0.5f)
-    featureMask |= VolumeFeature_Blanking;
-
-  // March-experiment selector (VTK_METAL_TEST_MARCH_VARIANT): encoded into the
-  // feature mask so each experiment gets its own specialized pipeline.
-  if (const int marchVariant = VolumeMarchVariant(); marchVariant != 0)
-  {
-    featureMask |=
-      (static_cast<uint32_t>(marchVariant) & 0xFu) << VolumeFeature_MarchVariantShift;
-  }
-
-  // V31 back-edge exit experiment (VTK_METAL_TEST_DOEXIT): dedicated feature
-  // bit so the reshaped march gets its own specialized pipeline.
-  if (VolumeMarchDoExit())
-  {
-    featureMask |= VolumeFeature_MarchDoExit;
-  }
-
-  // RG8 pair-packed slice representation experiment (VTK_METAL_TEST_RG8):
-  // dedicated feature bit so the pair-tap sampler gets its own pipeline.
-  if (VolumeRg8PairActive())
-  {
-    featureMask |= VolumeFeature_VolRg8;
-  }
-
-  // Transposed volume representation (VTK_METAL_TEST_VOLTRANSPOSE):
-  // dedicated feature bit so the swizzled-fetch march gets its own pipeline.
-  // Gated on the POLICY result recorded by this frame's volume upload (not
-  // the raw env): when dims make depth already shortest the upload stays
-  // identity and the swizzled pipeline must NOT be selected. The orientation
-  // itself rides the key's featureMaskExtra (fc_volTransposedY).
-  if (this->VolumeTextureAxisDepth != 0)
-  {
-    featureMask |= VolumeFeature_VolTransposed;
-  }
+  int featureMask = static_cast<int>(this->BuildVolumeFeatureMask(
+    *uniforms, lightingFeatureBits,
+    uniforms->UseRectilinear > 0.5f,
+    uniforms->UseNormalTexture > 0.5f,
+    false));
 
   // Composite slab tiling (VTK_METAL_TEST_NUM_SLABS): only on the blended
   // direct path (useDirectPipeline), and only for composite blending — the
@@ -10096,72 +10171,9 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
   uniforms.UseComputeNormalFromOpacity = this->ComputeNormalFromOpacity ? 1.0f : 0.0f;
 
   // Build feature mask for shader function constant specialization.
-  int featureMask = 0;
-  if (uniforms.UseGradientShading > 0.5f)
-    featureMask |= VolumeFeature_Shading;
-  if (uniforms.UseGradientOpacity > 0.5f)
-    featureMask |= VolumeFeature_GradientOpacity;
-  if (uniforms.UseMask > 0.5f)
-    featureMask |= VolumeFeature_Mask;
-  if (uniforms.UseMinMaxAccel > 0.5f)
-    featureMask |= VolumeFeature_MinMax;
-  if (hasNormalTexture)
-    featureMask |= VolumeFeature_NormalTexture;
-  if (uniforms.UseComputeNormalFromOpacity > 0.5f)
-    featureMask |= VolumeFeature_ComputeNormalFromOpacity;
-  if (uniforms.UseLinearVolumeInterpolation > 0.5f)
-    featureMask |= VolumeFeature_LinearInterpolation;
-  featureMask |= BlendModeToFeatureFlag(this->GetBlendMode());
-  if (VolumeFeatureIndependentPath(uniforms, featureMask))
-    featureMask |= VolumeFeature_IndependentComponents;
-  if (uniforms.UseTransfer2D > 0.5f)
-    featureMask |= VolumeFeature_Transfer2D;
-  if (this->RectilinearInput)
-    featureMask |= VolumeFeature_Rectilinear;
-  if (uniforms.UseDependentRGBA > 0.5f)
-    featureMask |= VolumeFeature_DependentRGBA;
-  if (uniforms.UseDependentLA > 0.5f)
-    featureMask |= VolumeFeature_DependentLA;
-  featureMask |= lightingFeatureBits;
-  if (this->RenderToImage)
-    featureMask |= VolumeFeature_RenderToImage;
-  if (uniforms.UseCropping > 0.5f)
-    featureMask |= VolumeFeature_Cropping;
-  if (uniforms.UseBlanking > 0.5f)
-    featureMask |= VolumeFeature_Blanking;
-
-  // March-experiment selector (VTK_METAL_TEST_MARCH_VARIANT): encoded into the
-  // feature mask so each experiment gets its own specialized pipeline.
-  if (const int marchVariant = VolumeMarchVariant(); marchVariant != 0)
-  {
-    featureMask |=
-      (static_cast<uint32_t>(marchVariant) & 0xFu) << VolumeFeature_MarchVariantShift;
-  }
-
-  // V31 back-edge exit experiment (VTK_METAL_TEST_DOEXIT): dedicated feature
-  // bit so the reshaped march gets its own specialized pipeline.
-  if (VolumeMarchDoExit())
-  {
-    featureMask |= VolumeFeature_MarchDoExit;
-  }
-
-  // RG8 pair-packed slice representation experiment (VTK_METAL_TEST_RG8):
-  // dedicated feature bit so the pair-tap sampler gets its own pipeline.
-  if (VolumeRg8PairActive())
-  {
-    featureMask |= VolumeFeature_VolRg8;
-  }
-
-  // Transposed volume representation (VTK_METAL_TEST_VOLTRANSPOSE):
-  // dedicated feature bit so the swizzled-fetch march gets its own pipeline.
-  // Gated on the POLICY result recorded by this frame's volume upload (not
-  // the raw env): when dims make depth already shortest the upload stays
-  // identity and the swizzled pipeline must NOT be selected. The orientation
-  // itself rides the key's featureMaskExtra (fc_volTransposedY).
-  if (this->VolumeTextureAxisDepth != 0)
-  {
-    featureMask |= VolumeFeature_VolTransposed;
-  }
+  int featureMask = static_cast<int>(this->BuildVolumeFeatureMask(
+    uniforms, lightingFeatureBits, this->RectilinearInput, hasNormalTexture,
+    this->RenderToImage));
 
   // Hardware-selection support (vtkHardwareSelector): during a selection render
   // with CELLS field association the volume is ray-cast with the selection
@@ -10491,50 +10503,10 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
         [atlasEnc endEncoding];
 
         // -- stage 2: segment builder --
-        PerBlockData segPbd;
-        this->BuildPerBlockData(segPbd, &uniforms);
-        // x=width y=height z=poolCapWords w=maxGaps (< shader's gaps[64])
-        uint32_t segMeta[4] = { static_cast<uint32_t>(rttWidth),
-                                static_cast<uint32_t>(rttHeight),
-                                static_cast<uint32_t>(this->SegPoolCapWords),
-                                16u };  // maxGaps == builder register capacity
-        id<MTLComputeCommandEncoder> segEnc =
-          [commandBuffer computeCommandEncoder];
-        [segEnc setComputePipelineState:(__bridge id<MTLComputePipelineState>)
-          this->SegBuildComputePipeline];
-        [segEnc setTexture:atlasA atIndex:0];
-        [segEnc setTexture:atlasB atIndex:1];
-        [segEnc setTexture:(__bridge id<MTLTexture>)this->MinMaxTexture
-                   atIndex:2];
-        [segEnc setTexture:atlasC atIndex:3];
-        // §38.17: the builder gained synth-input bindings; atlas-input sites
-        // pass flags bit0 = 0.
-        [segEnc setTexture:(__bridge id<MTLTexture>)this->VolumeTexture atIndex:4];
-        [segEnc setTexture:(__bridge id<MTLTexture>)(this->DepthTextureOcclusion
-            ? this->DepthTextureOcclusion : this->DummyDepthTexture) atIndex:5];
-        [segEnc setTexture:(__bridge id<MTLTexture>)(this->MinMaxBlockTexture
-            ? this->MinMaxBlockTexture : this->DummyMinMaxTexture) atIndex:6];
-        [segEnc setTexture:(__bridge id<MTLTexture>)(this->NoiseTexture
-            ? this->NoiseTexture : this->ColorOpacityTexture) atIndex:7];
-        [segEnc setBuffer:(__bridge id<MTLBuffer>)this->SegIndexBuffer
-                   offset:0 atIndex:0];
-        [segEnc setBuffer:segCntBuf offset:(NSUInteger)bufIdx * 256
-                   atIndex:1];
-        [segEnc setBuffer:(__bridge id<MTLBuffer>)this->SegPoolBuffer
-                   offset:0 atIndex:2];
-        [segEnc setBytes:&segMeta length:sizeof(segMeta) atIndex:3];
-        [segEnc setBytes:&segPbd length:sizeof(segPbd) atIndex:4];
-        [segEnc setBuffer:(__bridge id<MTLBuffer>)this->DummyRectCoordsBuffer
-                   offset:0 atIndex:7];
-        {
-          uint32_t buildFlagsRtt = 0u;
-          [segEnc setBytes:&buildFlagsRtt length:sizeof(buildFlagsRtt) atIndex:6];
-        }
-        [segEnc setBuffer:(__bridge id<MTLBuffer>)uniformBuf offset:0 atIndex:5];
-        MTLSize segTg = MTLSizeMake(8, 8, 1);
-        MTLSize segGroups = MTLSizeMake((rttWidth + 7) / 8, (rttHeight + 7) / 8, 1);
-        [segEnc dispatchThreadgroups:segGroups threadsPerThreadgroup:segTg];
-        [segEnc endEncoding];
+        this->EncodeSegmentBuilder((__bridge void*)commandBuffer,
+          (__bridge void*)uniformBuf, (__bridge void*)segCntBuf, bufIdx,
+          (__bridge void*)atlasA, (__bridge void*)atlasB,
+          (__bridge void*)atlasC, rttWidth, rttHeight, uniforms);
 
         this->SegActiveThisFrame = true;
         if (getenv("VTK_METAL_TEST_MM_SEG_DEBUG"))
@@ -10987,51 +10959,10 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
         } // segSkipAtlas
 
         // -- stage 2: segment builder --
-        PerBlockData segPbd;
-        this->BuildPerBlockData(segPbd, &uniforms);
-        // x=width y=height z=poolCapWords w=maxGaps (< shader's gaps[64])
-        uint32_t segMeta[4] = { static_cast<uint32_t>(renderWidth),
-                                static_cast<uint32_t>(renderHeight),
-                                static_cast<uint32_t>(this->SegPoolCapWords),
-                                16u };  // maxGaps == builder register capacity
-        id<MTLComputeCommandEncoder> segEnc =
-          [commandBuffer computeCommandEncoder];
-        [segEnc setComputePipelineState:(__bridge id<MTLComputePipelineState>)
-          this->SegBuildComputePipeline];
-        [segEnc setTexture:atlasA atIndex:0];
-        [segEnc setTexture:atlasB atIndex:1];
-        [segEnc setTexture:(__bridge id<MTLTexture>)this->MinMaxTexture
-                   atIndex:2];
-        [segEnc setTexture:atlasC atIndex:3];
-        // §38.17: the builder gained synth-input bindings; atlas-input sites
-        // pass flags bit0 = 0.
-        [segEnc setTexture:(__bridge id<MTLTexture>)this->VolumeTexture atIndex:4];
-        [segEnc setTexture:(__bridge id<MTLTexture>)(this->DepthTextureOcclusion
-            ? this->DepthTextureOcclusion : this->DummyDepthTexture) atIndex:5];
-        [segEnc setTexture:(__bridge id<MTLTexture>)(this->MinMaxBlockTexture
-            ? this->MinMaxBlockTexture : this->DummyMinMaxTexture) atIndex:6];
-        [segEnc setTexture:(__bridge id<MTLTexture>)(this->NoiseTexture
-            ? this->NoiseTexture : this->ColorOpacityTexture) atIndex:7];
-        [segEnc setBuffer:(__bridge id<MTLBuffer>)this->SegIndexBuffer
-                   offset:0 atIndex:0];
-        [segEnc setBuffer:segCntBuf offset:(NSUInteger)bufIdx * 256
-                   atIndex:1];
-        [segEnc setBuffer:(__bridge id<MTLBuffer>)this->SegPoolBuffer
-                   offset:0 atIndex:2];
-        [segEnc setBytes:&segMeta length:sizeof(segMeta) atIndex:3];
-        [segEnc setBytes:&segPbd length:sizeof(segPbd) atIndex:4];
-        [segEnc setBuffer:(__bridge id<MTLBuffer>)this->DummyRectCoordsBuffer
-                   offset:0 atIndex:7];
-        {
-          uint32_t buildFlagsRtt = 0u;
-          [segEnc setBytes:&buildFlagsRtt length:sizeof(buildFlagsRtt) atIndex:6];
-        }
-        [segEnc setBuffer:(__bridge id<MTLBuffer>)uniformBuf offset:0 atIndex:5];
-        MTLSize segTg = MTLSizeMake(8, 8, 1);
-        MTLSize segGroups = MTLSizeMake((renderWidth + 7) / 8,
-          (renderHeight + 7) / 8, 1);
-        [segEnc dispatchThreadgroups:segGroups threadsPerThreadgroup:segTg];
-        [segEnc endEncoding];
+        this->EncodeSegmentBuilder((__bridge void*)commandBuffer,
+          (__bridge void*)uniformBuf, (__bridge void*)segCntBuf, bufIdx,
+          (__bridge void*)atlasA, (__bridge void*)atlasB,
+          (__bridge void*)atlasC, renderWidth, renderHeight, uniforms);
 
         this->SegActiveThisFrame = true;
 

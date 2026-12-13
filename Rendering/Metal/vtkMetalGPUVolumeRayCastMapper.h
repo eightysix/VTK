@@ -722,6 +722,17 @@ private:
   // Build PerBlockData from global uniforms for single-block volumes.
   static void BuildPerBlockData(PerBlockData& pbd, const VolumeMapperUniforms* uniforms);
 
+  // Build the common shader-specialization feature mask from the uniform state
+  // plus per-frame flags (rectilinear input, normal texture, RTT output).
+  uint32_t BuildVolumeFeatureMask(const VolumeMapperUniforms& uniforms,
+    uint32_t lightingFeatureBits, bool rectilinear, bool normalTexture,
+    bool renderToImage);
+
+  // Encode the segment-builder compute pass shared by the direct and RTT paths.
+  void EncodeSegmentBuilder(void* commandBuffer, void* uniformBuf,
+    void* segCntBuf, uint32_t bufIdx, void* atlasA, void* atlasB,
+    void* atlasC, int width, int height, const VolumeMapperUniforms& uniforms);
+
   // Volume light uniforms for multi-light shading support.
   struct VolumeLightData {
     float position[4];
