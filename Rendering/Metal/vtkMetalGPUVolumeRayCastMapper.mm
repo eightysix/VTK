@@ -1417,8 +1417,9 @@ static int VolumeMinMaxBlockSize(double sampleDistance)
   // with byte-identical output (0 thresholded error vs GL). Re-run with the
   // §37.24 protocol (JITTER=0, MARCH_CAP=32, 2048², ABBA) also gives BS8
   // -21% axz / -18% obl, so the §37.23/§37.24 "BS16 wins" verdict (measured
-  // on old 1896bf38bd) no longer holds after the later cull/ladder + MV9
-  // work (perf_investigation_part2.md §22 observed the same erosion).
+  // on old 1896bf38bd) no longer holds after the later march restructuring
+  // (W1PRE/dense/rolled loops) + MV9 work (perf_investigation_part2.md §22
+  // observed the same erosion).
   // BS=32 regressed (+26% at 1024). Both tiers are therefore 8. Explicit env
   // overrides ({4,8,16,32}) remain for A/B; powers of two only so the
   // shader's exact fp-reciprocal index math stays exact.

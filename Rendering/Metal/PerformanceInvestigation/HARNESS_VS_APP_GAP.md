@@ -3823,13 +3823,18 @@ current HEAD. Re-running this exact §37.24 protocol (SD0.5, `JITTER=0`,
 `MARCH_CAP=32`, 2048², `IMAGE_SAMPLE_DISTANCE=1.0`, ABBA `16/8/8/16`, repeats
 agreeing <0.3%) gives BS8 ahead: `axz` 251.5→198.2 ms (-21%), `obl`
 87.8→71.9 ms (-18%). The §37.23/§37.24 verdict was measured on `1896bf38bd`
-(per §37.14); the later cull/ladder + MV9 work eroded BS16's fine-tier edge —
-`perf_investigation_part2.md` §22 (Sep 5) already reports the same erosion.
-The default is now uniform 8 (`VolumeMinMaxBlockSize`); see
-`metalanalysis_verification.md` "Min-Max Perf A/B". The §37.20/§37.21
-non-reproducibility caveat still applies, but the standard bench profile
-(`run_macos_metal_bench.sh --compare`) passes all 12 cases with DICOM SD0.5
--21..-24% and byte-identical output.
+(per §37.14); the later march restructuring (W1PRE/dense/rolled loops) + MV9
+work eroded BS16's fine-tier edge — `perf_investigation_part2.md` §22 (Sep 5)
+already reports the same erosion. Note the absolute ms here are also ~2x the
+§37.23/§38.2 tables: those are pre-restructure, and the Sep 5 handoff already
+re-baselined fine DICOM at "~96 ms at 2048" (current measures ~89.5), so the
+absolute delta is the documented re-baseline, not a new regression. The
+0.02 shading cull is *not* part of it — DICOM's binary 0/1 TF never enters the
+culled band (handoff: "provably unaffected"). The default is now uniform 8
+(`VolumeMinMaxBlockSize`); see `metalananalysis_verification.md` "Min-Max Perf
+A/B". The §37.20/§37.21 non-reproducibility caveat still applies, but the
+standard bench profile (`run_macos_metal_bench.sh --compare`) passes all 12
+cases with DICOM SD0.5 -21..-24% and byte-identical output.
 
 ### 37.14 Reproduction recipe for all §37 benchmarks
 

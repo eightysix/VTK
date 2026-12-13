@@ -672,11 +672,27 @@ The repeats within each arm agree to <0.3%, so the ordering is not noise: on
 current code BS8 wins, the opposite of §37.23/§37.24. That verdict was taken
 on `1896bf38bd` (§37.14 recipe); `perf_investigation_part2.md` §22 (Sep 5)
 already records that the fine-tier BS16 edge was "before cull+ladder … now …
-BS wins", i.e. the later cull/ladder and MV9 work eroded it. Absolute ms also
-sit ~2x above the §37.23 table, consistent with that report's own
-session-conditioned-absolute caveat. `perf_investigation_part2.md` §22/§23
-does not A/B BS8-vs-BS16 directly; it only shows blocks-on vs off (tie for
-sparse Airways, large win for dense SkinOnBlue), which this change preserves.
+BS wins", i.e. the later march restructuring (W1PRE/dense/rolled loops) and
+MV9 work eroded it. `perf_investigation_part2.md` §22/§23 does not A/B
+BS8-vs-BS16 directly; it only shows blocks-on vs off (tie for sparse Airways,
+large win for dense SkinOnBlue), which this change preserves.
+
+**Absolute-ms check (why these are ~2x the Aug tables).** Verified the run is
+genuinely mv9 on this case (mv0 130.4/130.8 ms vs mv9 89.5/90.1 ms; the
+`[march] variant=0` debug lines are the pre-warm permutations, not the active
+pipeline). The current 89.5 ms matches the Sep 5 handoff's corrected reference
+("real Airways blocks-on fine … ~96 ms at 2048", `volume_suite_handoff.md`),
+so the gap to §37.23/§38.2 (`axz` 120.4, `obl` 44.6) is the pre-restructure
+baseline, not a regression. It is **not** the 0.02 shading cull: DICOM's
+binary 0/1 TF never enters the culled band (handoff: "DICOM is provably
+unaffected").
+
+**Current-code finding (not changed, flagged for follow-up).** On this DICOM Y
+2048 SD0.5 case the minmax/accel path is net-negative: default mv9+mm+blocks
+89.5 ms vs raw (`MINMAX=0 ACCEL=0`) 64.8 ms vs forced dense bypass 64.4 ms;
+within mm, blocks help (no blocks 101.4 → 89.5). So the empty-space skip costs
+more than it saves on this view/transpose — worth a dedicated look, but not
+touched here since it may help the dense/axis cases.
 
 `run_macos_metal_bench.sh --compare` standard profile after the change:
 DICOM SD0.5 -21% to -24% Metal, VRC SD0.5 -26%, NIFTI flat, all 12 cases
