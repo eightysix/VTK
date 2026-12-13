@@ -1095,12 +1095,16 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
   float CachedLineWidth = -1.0f;     // P3-3A: track line width changes
   int CachedSampleCount = 0;        // 8A: track MSAA sample count changes
   vtkMTimeType CachedScalarMTime = 0;
-  // The geometry rebuild gate is keyed on scalarMTime, which folds in the
-  // current actor's vtkProperty MTime. That covers a mapper shared by several
-  // actors with different property colors baked into the geometry (their
-  // property objects differ, so their MTime differs). Actor transform/
-  // visibility/texture changes must NOT rebuild: they do not affect the buffers
-  // (see the rebuild gate in RenderPiece).
+  // The geometry rebuild gate keys on the actual property state that
+  // BuildGeometryBuffers bakes into the color buffers (color/opacity and edge
+  // color/opacity) instead of the property's MTime. That still covers a mapper
+  // shared by several actors (each with its own property values) while letting
+  // uniform-only property changes (lighting, ambient, diffuse, specular,
+  // metallic, roughness, interpolation, ...) update without wiping the geometry.
+  double CachedPropColor[3] = { -1.0, -1.0, -1.0 };
+  double CachedPropEdgeColor[3] = { -1.0, -1.0, -1.0 };
+  double CachedPropOpacity = -1.0;
+  double CachedPropEdgeOpacity = -1.0;
 
   // VBO coordinate shift/scale (mirrors vtkOpenGLVertexBufferObject::UpdateShiftScale).
   // Vertex positions are baked into the float32 buffers as
@@ -1677,6 +1681,10 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
     CachedRepresentation = -1;
     CachedEdgeVisibility = false;
     CachedLineWidth = -1.0f;
+    CachedPropColor[0] = CachedPropColor[1] = CachedPropColor[2] = -1.0;
+    CachedPropEdgeColor[0] = CachedPropEdgeColor[1] = CachedPropEdgeColor[2] = -1.0;
+    CachedPropOpacity = -1.0;
+    CachedPropEdgeOpacity = -1.0;
 
     for (auto& kv : ExtraAttributeBuffers)
     {
@@ -3931,12 +3939,31 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
         static_cast<vtkMTimeType>(this->GetLookupTable()->GetMTime()));
     }
 
-    // P2-1: Include actor property MTime so visual property changes force geometry rebuild
+    // P2-1: only the property state that BuildGeometryBuffers bakes into the
+    // color buffers (and edge color buffers) may force a geometry rebuild.
+    // Uniform-only property changes (lighting, ambient, diffuse, specular,
+    // metallic, roughness, interpolation, ...) are pushed through the material
+    // uniforms every frame and must not wipe the geometry/bundle/uniform caches.
+    double propColor[3] = { 0.0, 0.0, 0.0 };
+    double propEdgeColor[3] = { 0.0, 0.0, 0.0 };
+    double propOpacity = 1.0;
+    double propEdgeOpacity = 1.0;
+    if (vtkProperty* prop = act ? act->GetProperty() : nullptr)
     {
-      vtkProperty* prop = act ? act->GetProperty() : nullptr;
-      vtkMTimeType propertyMTime = prop ? prop->GetMTime() : 0;
-      scalarMTime = std::max(scalarMTime, propertyMTime);
+      prop->GetColor(propColor);
+      prop->GetEdgeColor(propEdgeColor);
+      propOpacity = prop->GetOpacity();
+      propEdgeOpacity = prop->GetEdgeOpacity();
     }
+    const bool propBufferStateChanged =
+      propColor[0] != this->Internals->CachedPropColor[0] ||
+      propColor[1] != this->Internals->CachedPropColor[1] ||
+      propColor[2] != this->Internals->CachedPropColor[2] ||
+      propEdgeColor[0] != this->Internals->CachedPropEdgeColor[0] ||
+      propEdgeColor[1] != this->Internals->CachedPropEdgeColor[1] ||
+      propEdgeColor[2] != this->Internals->CachedPropEdgeColor[2] ||
+      propOpacity != this->Internals->CachedPropOpacity ||
+      propEdgeOpacity != this->Internals->CachedPropEdgeOpacity;
 
     vtkMTimeType batchOverrideMTime = this->Internals->BatchOverrideMTime;
 
@@ -4124,6 +4151,7 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
         extraMTime != this->Internals->CachedExtraAttributesMTime ||
         scalarMTime != this->Internals->CachedScalarMTime ||
         batchOverrideMTime != this->Internals->CachedBatchOverrideMTime ||
+        propBufferStateChanged ||
         vboShiftScaleChanged)
     {
       this->Internals->ReleaseBuffers();
@@ -4133,6 +4161,14 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
       this->Internals->CachedExtraAttributesMTime = extraMTime;
       this->Internals->CachedScalarMTime = scalarMTime;
       this->Internals->CachedBatchOverrideMTime = batchOverrideMTime;
+      this->Internals->CachedPropColor[0] = propColor[0];
+      this->Internals->CachedPropColor[1] = propColor[1];
+      this->Internals->CachedPropColor[2] = propColor[2];
+      this->Internals->CachedPropEdgeColor[0] = propEdgeColor[0];
+      this->Internals->CachedPropEdgeColor[1] = propEdgeColor[1];
+      this->Internals->CachedPropEdgeColor[2] = propEdgeColor[2];
+      this->Internals->CachedPropOpacity = propOpacity;
+      this->Internals->CachedPropEdgeOpacity = propEdgeOpacity;
       this->BuildGeometryBuffers((void*)device, input, act);
     }
 
