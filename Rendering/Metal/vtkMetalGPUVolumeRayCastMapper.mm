@@ -2759,8 +2759,12 @@ bool vtkMetalGPUVolumeRayCastMapper::EnsureSegResources(
 
     id<MTLBuffer> idxBuf = [device newBufferWithLength:(NSUInteger)width * height * 4
                                                options:MTLResourceStorageModePrivate];
-    // Claim counter: shared so the CPU can zero it each frame.
-    id<MTLBuffer> cntBuf = [device newBufferWithLength:4
+    // Claim counter: shared so the CPU can zero it each frame. Triple-buffered
+    // (3 slots, indexed by UniformFrameIndex % 3) so zeroing/reading the
+    // current frame's slot never races with still-in-flight prior frames. Slots
+    // are 256-byte aligned to satisfy Metal's constant-buffer offset alignment
+    // on all GPU families (Apple Silicon only needs 4, but 256 is portable).
+    id<MTLBuffer> cntBuf = [device newBufferWithLength:3 * 256
                                                options:MTLResourceStorageModeShared];
     // Gap pool: cap at 192 MiB (48M words) or the device maximum. Overflowed
     // rays fall back to compositing every sample.
@@ -3919,18 +3923,14 @@ void vtkMetalGPUVolumeRayCastMapper::GetColorImage(vtkImageData* output)
 
     unsigned char* ptr = static_cast<unsigned char*>(output->GetScalarPointer());
     const NSUInteger bytesPerRow = static_cast<NSUInteger>(w) * 4; // RGBA8Unorm
-    void* tmp = malloc(bytesPerRow * static_cast<NSUInteger>(h));
-    if (!tmp)
-    {
-      return;
-    }
+    std::vector<unsigned char> tmp(bytesPerRow * static_cast<NSUInteger>(h));
 
-    [tex getBytes:tmp bytesPerRow:bytesPerRow
+    [tex getBytes:tmp.data() bytesPerRow:bytesPerRow
         bytesPerImage:bytesPerRow * static_cast<NSUInteger>(h)
            fromRegion:MTLRegionMake2D(0, 0, w, h)
           mipmapLevel:0 slice:0];
 
-    unsigned char* src = static_cast<unsigned char*>(tmp);
+    unsigned char* src = tmp.data();
     // Metal getBytes returns the top texture row first; vtkImageData expects
     // the first row at the bottom of the image (matching OpenGL readback), so
     // flip rows vertically. The RGBA8Unorm bytes are already 0-255.
@@ -5131,13 +5131,19 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateBlankingTexture(
       const unsigned char* src = cellBlank->GetPointer(0);
       for (vtkIdType k = 0; k < nz; ++k)
       {
-        const vtkIdType kc = (k < nz - 1) ? k : nz - 2;
+        // Clamp the last point slice onto the last cell along each axis. Use
+        // the cell extents (c*) rather than n*-2 so single-slice axes
+        // (n == 1) map to cell 0 instead of a negative index.
+        const vtkIdType kc =
+          std::min<vtkIdType>(k, std::max<vtkIdType>(0, c2 - 1));
         for (vtkIdType j = 0; j < ny; ++j)
         {
-          const vtkIdType jc = (j < ny - 1) ? j : ny - 2;
+          const vtkIdType jc =
+            std::min<vtkIdType>(j, std::max<vtkIdType>(0, c1 - 1));
           for (vtkIdType i = 0; i < nx; ++i)
           {
-            const vtkIdType ic = (i < nx - 1) ? i : nx - 2;
+            const vtkIdType ic =
+              std::min<vtkIdType>(i, std::max<vtkIdType>(0, c0 - 1));
             vtkIdType texel = (k * ny + j) * nx + i;
             vtkIdType cellId;
             if (cellData)
@@ -5594,9 +5600,13 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateTransfer2DTexture(
     }
 
     int dataType = scalars->GetDataType();
-    vtkIdType numTuples = scalars->GetNumberOfTuples();
+    const int srcComponents = scalars->GetNumberOfComponents();
     const int w = dims[0];
     const int h = dims[1];
+    // The 2D TF image may report more tuples than its w*h image region; clamp
+    // so the conversion below cannot write past the w*h*4 output vector.
+    vtkIdType numTuples = std::min(scalars->GetNumberOfTuples(),
+      static_cast<vtkIdType>(w) * h);
 
     @autoreleasepool
     {
@@ -5605,7 +5615,9 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateTransfer2DTexture(
       std::vector<uint16_t> tf2DData(static_cast<size_t>(w) * h * 4);
       // Convert to half-float RGBA. ConvertVolumeData writes component c
       // (c < numComp) from the source; RGBA sources map 1:1 to the 4 outputs.
-      ConvertVolumeData(scalars->GetVoidPointer(0), dataType, 4,
+      // Pass the real source component count so >=5-component arrays are read
+      // with the correct stride instead of a hard-coded 4.
+      ConvertVolumeData(scalars->GetVoidPointer(0), dataType, srcComponents,
         numTuples, tf2DData.data(), true, 4, scalars);
 
       // Swap rather than in-place update (see UpdateTransferFunctionTexture).
@@ -5708,16 +5720,23 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateTransfer2DYAxisTexture(
     this->Transfer2DYAxisRange[1] = range[1];
 
     int dataType = arr->GetDataType();
-    vtkIdType numTuples = arr->GetNumberOfTuples();
+    const int srcComponents = arr->GetNumberOfComponents();
+    const vtkIdType voxelCount =
+      static_cast<vtkIdType>(dims[0]) * dims[1] * dims[2];
+    // The upload below covers the whole dims-sized texture, so size the
+    // staging buffer from the voxel count (not the reported tuple count) and
+    // convert at most that many tuples. This avoids over-reading a source that
+    // reports fewer tuples than the texture has voxels.
+    vtkIdType numTuples = std::min(arr->GetNumberOfTuples(), voxelCount);
     bool useHalf = this->PreferHalfPrecision && HalfRangeIsSafe(range[0], range[1]);
 
     @autoreleasepool
     {
       id<MTLDevice> device = (__bridge id<MTLDevice>)mtlDeviceVoid;
 
-      size_t nBytes = static_cast<size_t>(numTuples) * (useHalf ? 2 : 4);
-      std::vector<uint8_t> yData(nBytes);
-      ConvertVolumeData(arr->GetVoidPointer(0), dataType, 1,
+      size_t nBytes = static_cast<size_t>(voxelCount) * (useHalf ? 2 : 4);
+      std::vector<uint8_t> yData(nBytes, 0);
+      ConvertVolumeData(arr->GetVoidPointer(0), dataType, srcComponents,
         numTuples, yData.data(), useHalf, 1, arr);
 
       // Swap rather than in-place update (see UpdateTransferFunctionTexture).
@@ -5799,8 +5818,13 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateMaskTexture(
       // Get the data pointer
       int numComponents = arr->GetNumberOfComponents();
 
-      // Choose mask texture format based on data type to minimize memory
-      vtkIdType numTuples = arr->GetNumberOfTuples();
+      // Choose mask texture format based on data type to minimize memory.
+      // The upload covers the full dims-sized texture, so stage from the voxel
+      // count (not the reported tuple count) and copy at most that many
+      // tuples; unfilled staging stays zero-initialized.
+      const vtkIdType voxelCount =
+        static_cast<vtkIdType>(dims[0]) * dims[1] * dims[2];
+      vtkIdType numTuples = std::min(arr->GetNumberOfTuples(), voxelCount);
       int dataType = arr->GetDataType();
       MTLPixelFormat chosenFormat;
       NSUInteger bytesPerPixel = 0;
@@ -5813,7 +5837,7 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateMaskTexture(
       {
         chosenFormat = MTLPixelFormatR8Unorm;
         bytesPerPixel = 1;
-        byteData.resize(numTuples);
+        byteData.resize(voxelCount);
         const unsigned char* src = static_cast<const unsigned char*>(arr->GetVoidPointer(0));
         if (numComponents == 1)
         {
@@ -5832,7 +5856,7 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateMaskTexture(
       {
         chosenFormat = MTLPixelFormatR16Unorm;
         bytesPerPixel = 2;
-        shortData.resize(numTuples);
+        shortData.resize(voxelCount);
         const unsigned short* src = static_cast<const unsigned short*>(arr->GetVoidPointer(0));
         if (numComponents == 1)
         {
@@ -5851,7 +5875,7 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateMaskTexture(
       {
         chosenFormat = MTLPixelFormatR32Float;
         bytesPerPixel = 4;
-        floatData.resize(numTuples);
+        floatData.resize(voxelCount);
 
         if (dataType == VTK_FLOAT)
         {
@@ -6629,6 +6653,32 @@ bool vtkMetalGPUVolumeRayCastMapper::ComputeMinMaxGPU(
     // --- Command buffer ---
     id<MTLCommandBuffer> cmdBuf = [queue commandBuffer];
     cmdBuf.label = @"VTK Volume MinMax Compute";
+    // Zero the empty-block counter on the GPU inside this command buffer. A
+    // CPU memset of the shared buffer would race a prior min-max command
+    // buffer that may still be in flight (this buffer is committed outside the
+    // frame semaphore). The blit is ordered before the reduce dispatch below
+    // because it is encoded into the same command buffer.
+    id<MTLBuffer> cntBuf = nil;
+    if (wantBlocks)
+    {
+      if (!this->MinMaxCountBuffer)
+      {
+        id<MTLBuffer> newCntBuf =
+          [device newBufferWithLength:sizeof(uint32_t)
+                              options:MTLResourceStorageModeShared];
+        if (!newCntBuf)
+        {
+          vtkErrorMacro("Failed to create minmax counter buffer");
+          return false;
+        }
+        AssignMetalObject(this->MinMaxCountBuffer, newCntBuf);
+      }
+      cntBuf = (__bridge id<MTLBuffer>)this->MinMaxCountBuffer;
+      id<MTLBlitCommandEncoder> zeroEnc = [cmdBuf blitCommandEncoder];
+      zeroEnc.label = @"Zero MinMax Counter";
+      [zeroEnc fillBuffer:cntBuf range:NSMakeRange(0, sizeof(uint32_t)) value:0];
+      [zeroEnc endEncoding];
+    }
     id<MTLComputeCommandEncoder> mmEnc = [cmdBuf computeCommandEncoder];
     mmEnc.label = @"Volume Compute MinMax";
 
@@ -6689,24 +6739,12 @@ bool vtkMetalGPUVolumeRayCastMapper::ComputeMinMaxGPU(
       this->MinMaxBlockDims[2] = blkDims[2];
       this->MinMaxBlockSize = blockSize;
 
-      // Empty-block counter (shared uint): zeroed on the CPU before the
-      // dispatch reads it; the command buffer's completion handler converts
-      // it into MinMaxEmptyBlockFraction without stalling the frame.
-      if (!this->MinMaxCountBuffer)
-      {
-        id<MTLBuffer> cntBuf = [device newBufferWithLength:sizeof(uint32_t)
-                                                   options:MTLResourceStorageModeShared];
-        if (!cntBuf)
-        {
-          vtkErrorMacro("Failed to create minmax counter buffer");
-          return false;
-        }
-        AssignMetalObject(this->MinMaxCountBuffer, cntBuf);
-      }
+      // Empty-block counter (shared uint): zeroed by the blit encoded above
+      // (in this same command buffer, ordered before the reduce dispatch). The
+      // command buffer's completion handler converts the final count into
+      // MinMaxEmptyBlockFraction without stalling the frame.
       const NSUInteger totalBlocks =
         static_cast<NSUInteger>(blkDims[0]) * blkDims[1] * blkDims[2];
-      id<MTLBuffer> cntBuf = (__bridge id<MTLBuffer>)this->MinMaxCountBuffer;
-      memset(cntBuf.contents, 0, sizeof(uint32_t));
 
       [mmEnc setComputePipelineState:
         (__bridge id<MTLComputePipelineState>)(
@@ -6736,17 +6774,23 @@ bool vtkMetalGPUVolumeRayCastMapper::ComputeMinMaxGPU(
         std::min(blkTg, static_cast<NSUInteger>(blkDims[2])));
       [mmEnc dispatchThreads:blkGrid threadsPerThreadgroup:blkThreadgroup];
       this->MinMaxEmptyBlockTotal = totalBlocks;
-      __weak vtkMetalGPUVolumeRayCastMapper* weakThis = this;
+      // Capture a shared sink by value instead of `this`: the min-max command
+      // buffer is committed outside the frame semaphore, so this handler can
+      // fire after the mapper is destroyed. A raw/`__weak` C++ `this` would be
+      // a dangling pointer under MRC.
+      std::shared_ptr<std::atomic<float>> fractionSink =
+        this->MinMaxEmptyBlockFraction;
       id<MTLBuffer> handlerBuf = cntBuf;
       [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer>) {
-        vtkMetalGPUVolumeRayCastMapper* m = weakThis;
-        if (!m) return;
         const uint32_t empties =
           *static_cast<const uint32_t*>(handlerBuf.contents);
         const float frac = (totalBlocks > 0 && empties <= totalBlocks)
           ? static_cast<float>(empties) / static_cast<float>(totalBlocks)
           : 1.0f;
-        m->MinMaxEmptyBlockFraction.store(frac, std::memory_order_relaxed);
+        if (fractionSink)
+        {
+          fractionSink->store(frac, std::memory_order_relaxed);
+        }
         if (getenv("VTK_METAL_TEST_TR_DUMP") || getenv("VTK_METAL_TEST_TR_BENCH"))
         {
           fprintf(stderr, "[TRMM] empty-block fraction %.4f (%u/%zu)\n",
@@ -10234,8 +10278,13 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
     {
       id<MTLBuffer> segCntBuf =
         (__bridge id<MTLBuffer>)this->SegPoolCounterBuffer;
-      *(uint32_t*)segCntBuf.contents = 0;
-      [segCntBuf didModifyRange:NSMakeRange(0, 4)];
+      // Zero this frame's slot (uniform triple-buffer index). Slot
+      // `bufIdx` was last used by frame N-3, which the frame semaphore
+      // guarantees has completed, so this is race-free. Shared storage is
+      // CPU/GPU coherent on Apple silicon, so no didModifyRange: is needed
+      // (and it is invalid for MTLResourceStorageModeShared).
+      uint32_t* segCntPtr = static_cast<uint32_t*>(segCntBuf.contents) + bufIdx * 64;
+      *segCntPtr = 0;
 
       id<MTLTexture> atlasA = (__bridge id<MTLTexture>)this->SegAtlasATexture;
       id<MTLTexture> atlasB = (__bridge id<MTLTexture>)this->SegAtlasBTexture;
@@ -10305,7 +10354,8 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
             ? this->NoiseTexture : this->ColorOpacityTexture) atIndex:7];
         [segEnc setBuffer:(__bridge id<MTLBuffer>)this->SegIndexBuffer
                    offset:0 atIndex:0];
-        [segEnc setBuffer:segCntBuf offset:0 atIndex:1];
+        [segEnc setBuffer:segCntBuf offset:(NSUInteger)bufIdx * 256
+                   atIndex:1];
         [segEnc setBuffer:(__bridge id<MTLBuffer>)this->SegPoolBuffer
                    offset:0 atIndex:2];
         [segEnc setBytes:&segMeta length:sizeof(segMeta) atIndex:3];
@@ -10695,17 +10745,19 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
 
         id<MTLBuffer> segCntBuf =
           (__bridge id<MTLBuffer>)this->SegPoolCounterBuffer;
-        // TEMP-DIAG §35.14: last frame's final claim count (buffer completed
-        // behind the frame semaphore before we get here).
-        this->SegLastClaimWords.store(
-          *static_cast<uint32_t*>(segCntBuf.contents));
+        // This frame's uniform triple-buffer slot. It was last touched by
+        // frame N-3 (already completed), so reading the stale claim count and
+        // zeroing it here cannot race with any in-flight frame. Shared storage
+        // is coherent, so didModifyRange: is unnecessary and invalid.
+        uint32_t* segCntPtr = static_cast<uint32_t*>(segCntBuf.contents) + bufIdx * 64;
+        this->SegLastClaimWords.store(*segCntPtr);
         if (getenv("VTK_METAL_TEST_MM_SEG_DEBUG") &&
             this->SegLastClaimWords.load() > 0)
-          fprintf(stderr, "[seg] prev claims: %u words (%.1f MB)\n",
+          fprintf(stderr, "[seg] slot %d claims: %u words (%.1f MB)\n",
+            bufIdx,
             this->SegLastClaimWords.load(),
             4.0 * this->SegLastClaimWords.load() / (1024.0 * 1024.0));
-        *(uint32_t*)segCntBuf.contents = 0;
-        [segCntBuf didModifyRange:NSMakeRange(0, 4)];
+        *segCntPtr = 0;
 
         id<MTLTexture> atlasA = (__bridge id<MTLTexture>)this->SegAtlasATexture;
         id<MTLTexture> atlasB = (__bridge id<MTLTexture>)this->SegAtlasBTexture;
@@ -10791,7 +10843,8 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
             ? this->NoiseTexture : this->ColorOpacityTexture) atIndex:7];
         [segEnc setBuffer:(__bridge id<MTLBuffer>)this->SegIndexBuffer
                    offset:0 atIndex:0];
-        [segEnc setBuffer:segCntBuf offset:0 atIndex:1];
+        [segEnc setBuffer:segCntBuf offset:(NSUInteger)bufIdx * 256
+                   atIndex:1];
         [segEnc setBuffer:(__bridge id<MTLBuffer>)this->SegPoolBuffer
                    offset:0 atIndex:2];
         [segEnc setBytes:&segMeta length:sizeof(segMeta) atIndex:3];

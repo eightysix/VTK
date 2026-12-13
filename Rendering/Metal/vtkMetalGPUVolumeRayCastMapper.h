@@ -19,6 +19,7 @@
 #include <vector>       // For std::vector
 #include <string>       // For std::string
 #include <atomic>       // For std::atomic (MinMaxEmptyBlockFraction)
+#include <memory>       // For std::shared_ptr (completion-handler sink)
 #include <unordered_map> // For pipeline cache
 #include <functional>    // For std::hash
 
@@ -347,8 +348,10 @@ private:
   // the reduce dispatch's completion handler. When skipping cannot pay on a
   // transfer function (mostly-solid lattice), BuildPerBlockData clears the
   // walk-enable flag so the march matches raw cost instead of paying the
-  // lattice walk for nothing.
-  std::atomic<float> MinMaxEmptyBlockFraction{1.0f};
+  // lattice walk for nothing. Held through a shared_ptr so the completion
+  // handler can outlive the mapper without dereferencing a dangling `this`.
+  std::shared_ptr<std::atomic<float>> MinMaxEmptyBlockFraction =
+    std::make_shared<std::atomic<float>>(1.0f);
   std::size_t MinMaxEmptyBlockTotal = 0;  // blocks per build (denominator)
   void* MinMaxCountBuffer = nullptr;     // id<MTLBuffer> shared uint atomic counter
   // §35.5 headroom A/B (VTK_METAL_TEST_MM_SUPER): third occupancy level —
@@ -364,7 +367,7 @@ private:
   void* SegAtlasCTexture = nullptr;      // id<MTLTexture> 2D RGBA32Float: (rayDir.xyz)
   void* SegIndexBuffer = nullptr;        // id<MTLBuffer> u32 per-pixel pool offset (UINT_MAX = none)
   void* SegPoolBuffer = nullptr;         // id<MTLBuffer> compacted gap records (word0=count, then (start<<16|end) u16 pairs)
-  void* SegPoolCounterBuffer = nullptr;  // id<MTLBuffer> shared u32 atomic claim counter (CPU-zeroed per frame)
+  void* SegPoolCounterBuffer = nullptr;  // id<MTLBuffer> shared 3x u32 atomic claim counters (one slot per in-flight frame)
   void* SegDummyBuffer = nullptr;        // id<MTLBuffer> 16B zeros bound at slots 6/7 when disabled
   void* SegMarchTexture = nullptr;       // id<MTLTexture> 2D RGBA16Float offscreen march target
   void* SegBuildComputePipeline = nullptr; // id<MTLComputePipelineState> — volume_segment_build
