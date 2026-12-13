@@ -14,6 +14,8 @@
 #include <vector>
 
 VTK_ABI_NAMESPACE_BEGIN
+class vtkAlgorithm;
+class vtkDemandDrivenPipeline;
 class vtkOverrideAttribute;
 class vtkPointData;
 class vtkTexture;
@@ -167,9 +169,16 @@ private:
   void operator=(const vtkMetalPolyDataMapper&) = delete;
 
   // Bounds cache: bounds are recomputed only when the input data object, the
-  // upstream pipeline MTime, or the piece/ghost request changes.
+  // upstream pipeline MTime, or the piece/ghost request changes. The cached
+  // producer/executive/input pointers let the hot per-frame path skip the
+  // executive lookups entirely; they are revalidated whenever the mapper
+  // itself is modified (which covers SetInput/SetInputConnection).
   bool BoundsCacheValid = false;
   vtkPolyData* BoundsCacheInput = nullptr;
+  vtkAlgorithm* BoundsCacheAlgorithm = nullptr;
+  vtkDemandDrivenPipeline* BoundsCacheExecutive = nullptr;
+  bool BoundsCacheSourceLike = false;
+  vtkMTimeType BoundsCacheMapperMTime = 0;
   vtkMTimeType BoundsCacheInputMTime = 0;
   vtkMTimeType BoundsCachePipelineMTime = 0;
   int BoundsCachePiece = -1;

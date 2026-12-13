@@ -1774,6 +1774,42 @@ void vtkMetalPolyDataMapper::SetVBOShiftScaleMethod(int method)
 // MTime, and the piece/ghost request are all unchanged since the last compute.
 double* vtkMetalPolyDataMapper::GetBounds()
 {
+  const int piece = this->NumberOfSubPieces * this->Piece;
+  const int numPieces = this->NumberOfSubPieces * this->NumberOfPieces;
+
+  // Hot path: the mapper was not modified (so the cached producer/executive
+  // pointers are still current) and nothing that affects the bounds changed
+  // since the last compute. Use the cached producer/executive to skip the
+  // GetInputAlgorithm()/SafeDownCast() executive lookups, but still re-read the
+  // input through the executive for pointer identity — a producer may replace
+  // its output data object without bumping the mapper's MTime, and the cached
+  // pointer may already have been released, so it must never be dereferenced.
+  if (this->BoundsCacheValid && !this->Static &&
+    this->GetMTime() == this->BoundsCacheMapperMTime &&
+    this->GetExecutive() == this->BoundsCacheExecutive && this->BoundsCacheAlgorithm &&
+    this->BoundsCacheExecutive)
+  {
+    vtkMTimeType pipelineMTime;
+    if (this->BoundsCacheSourceLike)
+    {
+      pipelineMTime = this->BoundsCacheAlgorithm->GetMTime();
+    }
+    else
+    {
+      this->BoundsCacheExecutive->UpdatePipelineMTime();
+      pipelineMTime = this->BoundsCacheExecutive->GetPipelineMTime();
+    }
+    vtkPolyData* input = this->GetInput();
+    const vtkMTimeType inputMTime = input ? input->GetMTime() : 0;
+    if (input == this->BoundsCacheInput && inputMTime == this->BoundsCacheInputMTime &&
+      pipelineMTime == this->BoundsCachePipelineMTime && piece == this->BoundsCachePiece &&
+      numPieces == this->BoundsCacheNumPieces &&
+      this->GhostLevel == this->BoundsCacheGhostLevel)
+    {
+      return this->Bounds;
+    }
+  }
+
   vtkAlgorithm* alg = this->GetInputAlgorithm();
   vtkDemandDrivenPipeline* exec =
     vtkDemandDrivenPipeline::SafeDownCast(this->GetExecutive());
@@ -1785,42 +1821,16 @@ double* vtkMetalPolyDataMapper::GetBounds()
     return this->Superclass::GetBounds();
   }
 
-  // Cheap metadata pass (no data execution) to bring the pipeline MTime up to
-  // date without running the expensive UpdatePiece(). A source-like producer
-  // (no input ports) has no upstream pipeline to walk, so its own MTime is the
-  // complete pipeline MTime; avoid the executive's recursive
-  // ComputePipelineMTime traversal on this hot culling path.
+  // A source-like producer (no input ports) has no upstream pipeline to walk,
+  // so its own MTime is the complete pipeline MTime; deep pipelines still need
+  // the executive's (metadata-only) recursive ComputePipelineMTime traversal.
   const bool sourceLike = (alg->GetNumberOfInputPorts() == 0);
-  vtkMTimeType pipelineMTime;
-  if (sourceLike)
-  {
-    pipelineMTime = alg->GetMTime();
-  }
-  else
-  {
-    exec->UpdatePipelineMTime();
-    pipelineMTime = exec->GetPipelineMTime();
-  }
-
-  vtkPolyData* input = this->GetInput();
-  const vtkMTimeType inputMTime = input ? input->GetMTime() : 0;
-  const int piece = this->NumberOfSubPieces * this->Piece;
-  const int numPieces = this->NumberOfSubPieces * this->NumberOfPieces;
-
-  if (this->BoundsCacheValid && input == this->BoundsCacheInput &&
-      inputMTime == this->BoundsCacheInputMTime &&
-      pipelineMTime == this->BoundsCachePipelineMTime &&
-      piece == this->BoundsCachePiece && numPieces == this->BoundsCacheNumPieces &&
-      this->GhostLevel == this->BoundsCacheGhostLevel)
-  {
-    return this->Bounds;
-  }
 
   double* bounds = this->Superclass::GetBounds();
 
-  // Re-read after the update: UpdatePiece() may execute the pipeline and bump
-  // the pipeline MTime / replace the input data object.
-  input = this->GetInput();
+  // Re-read after the update: UpdatePiece() may execute the pipeline and
+  // replace the input data object.
+  vtkPolyData* input = this->GetInput();
   vtkMTimeType postPipelineMTime;
   if (sourceLike)
   {
@@ -1832,6 +1842,10 @@ double* vtkMetalPolyDataMapper::GetBounds()
     postPipelineMTime = exec->GetPipelineMTime();
   }
   this->BoundsCacheInput = input;
+  this->BoundsCacheAlgorithm = alg;
+  this->BoundsCacheExecutive = exec;
+  this->BoundsCacheSourceLike = sourceLike;
+  this->BoundsCacheMapperMTime = this->GetMTime();
   this->BoundsCacheInputMTime = input ? input->GetMTime() : 0;
   this->BoundsCachePipelineMTime = postPipelineMTime;
   this->BoundsCachePiece = piece;
