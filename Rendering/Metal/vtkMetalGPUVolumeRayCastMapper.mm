@@ -7646,6 +7646,56 @@ uint32_t vtkMetalGPUVolumeRayCastMapper::VolumeLightingFeatureBits(
 }
 
 //------------------------------------------------------------------------------
+// Build the 8-corner proxy box (GL's {000,100,010,110,001,101,011,111} model-
+// space corner order, 6 faces / 12 triangles) shared by the camera-outside and
+// camera-inside proxy-geometry paths.
+static void BuildVolumeBoundsBoxPolyData(vtkPolyData* boxSource, const double bounds[6])
+{
+  vtkNew<vtkCellArray> cells;
+  vtkNew<vtkPoints> points;
+  points->SetDataTypeToDouble();
+  double corners[24] = {
+    bounds[0], bounds[2], bounds[4],
+    bounds[1], bounds[2], bounds[4],
+    bounds[0], bounds[3], bounds[4],
+    bounds[1], bounds[3], bounds[4],
+    bounds[0], bounds[2], bounds[5],
+    bounds[1], bounds[2], bounds[5],
+    bounds[0], bounds[3], bounds[5],
+    bounds[1], bounds[3], bounds[5],
+  };
+  for (int i = 0; i < 8; ++i)
+  {
+    points->InsertNextPoint(corners + i * 3);
+  }
+
+  // 6 faces, 12 triangles (0-2-1 winding swap).
+  int tris[36] = {
+    0, 1, 2,
+    1, 3, 2,
+    1, 5, 3,
+    5, 7, 3,
+    5, 4, 7,
+    4, 6, 7,
+    4, 0, 6,
+    0, 2, 6,
+    2, 3, 6,
+    3, 7, 6,
+    0, 4, 1,
+    1, 4, 5
+  };
+  for (int i = 0; i < 12; ++i)
+  {
+    cells->InsertNextCell(3);
+    cells->InsertCellPoint(tris[i * 3]);
+    cells->InsertCellPoint(tris[i * 3 + 2]);
+    cells->InsertCellPoint(tris[i * 3 + 1]);
+  }
+  boxSource->SetPoints(points);
+  boxSource->SetPolys(cells);
+}
+
+//------------------------------------------------------------------------------
 bool vtkMetalGPUVolumeRayCastMapper::SetupBuffers(
   void* mtlDeviceVoid, vtkRenderer* ren, vtkVolume* vol, vtkImageData* input)
 {
@@ -7732,51 +7782,7 @@ bool vtkMetalGPUVolumeRayCastMapper::SetupBuffers(
         // GL feeds BBoxPolyData positions straight to in_vertexPos — and the
         // vertex shader forwards them via UseDataSpaceBoxVertices.
         vtkNew<vtkPolyData> boxSource;
-        {
-          vtkNew<vtkCellArray> cells;
-          vtkNew<vtkPoints> points;
-          points->SetDataTypeToDouble();
-          // GL's DataGeometry corner order {000,100,010,110,001,101,011,111}
-          // in model space (identical to the camera-inside boxSource corners).
-          double corners[24] = {
-            this->ModelBounds[0], this->ModelBounds[2], this->ModelBounds[4],
-            this->ModelBounds[1], this->ModelBounds[2], this->ModelBounds[4],
-            this->ModelBounds[0], this->ModelBounds[3], this->ModelBounds[4],
-            this->ModelBounds[1], this->ModelBounds[3], this->ModelBounds[4],
-            this->ModelBounds[0], this->ModelBounds[2], this->ModelBounds[5],
-            this->ModelBounds[1], this->ModelBounds[2], this->ModelBounds[5],
-            this->ModelBounds[0], this->ModelBounds[3], this->ModelBounds[5],
-            this->ModelBounds[1], this->ModelBounds[3], this->ModelBounds[5],
-          };
-          for (int i = 0; i < 8; ++i)
-          {
-            points->InsertNextPoint(corners + i * 3);
-          }
-          // 6 faces 12 triangles (GL's tris with GL's 0-2-1 winding swap)
-          int tris[36] = {
-            0, 1, 2,
-            1, 3, 2,
-            1, 5, 3,
-            5, 7, 3,
-            5, 4, 7,
-            4, 6, 7,
-            4, 0, 6,
-            0, 2, 6,
-            2, 3, 6,
-            3, 7, 6,
-            0, 4, 1,
-            1, 4, 5
-          };
-          for (int i = 0; i < 12; ++i)
-          {
-            cells->InsertNextCell(3);
-            cells->InsertCellPoint(tris[i * 3]);
-            cells->InsertCellPoint(tris[i * 3 + 2]);
-            cells->InsertCellPoint(tris[i * 3 + 1]);
-          }
-          boxSource->SetPoints(points);
-          boxSource->SetPolys(cells);
-        }
+        BuildVolumeBoundsBoxPolyData(boxSource, this->ModelBounds);
 
         vtkNew<vtkDensifyPolyData> densifyPolyData;
         densifyPolyData->SetInputData(boxSource);
@@ -7879,58 +7885,7 @@ bool vtkMetalGPUVolumeRayCastMapper::SetupBuffers(
       {
         // Camera inside: clip bounding box against near plane
         vtkNew<vtkPolyData> boxSource;
-
-        {
-          vtkNew<vtkCellArray> cells;
-          vtkNew<vtkPoints> points;
-          points->SetDataTypeToDouble();
-
-          // Corner order matches GL's ijkCorners {000,100,010,110,001,101,011,111}
-          // so that the shared tris[36] triangulates the faces with identical diagonals.
-          double geometry[24] = {
-            this->ModelBounds[0], this->ModelBounds[2], this->ModelBounds[4],
-            this->ModelBounds[1], this->ModelBounds[2], this->ModelBounds[4],
-            this->ModelBounds[0], this->ModelBounds[3], this->ModelBounds[4],
-            this->ModelBounds[1], this->ModelBounds[3], this->ModelBounds[4],
-            this->ModelBounds[0], this->ModelBounds[2], this->ModelBounds[5],
-            this->ModelBounds[1], this->ModelBounds[2], this->ModelBounds[5],
-            this->ModelBounds[0], this->ModelBounds[3], this->ModelBounds[5],
-            this->ModelBounds[1], this->ModelBounds[3], this->ModelBounds[5],
-          };
-
-          for (int i = 0; i < 8; ++i)
-          {
-            points->InsertNextPoint(geometry + i * 3);
-          }
-
-          // 6 faces 12 triangles (clockwise winding for vtkClipConvexPolyData)
-          int tris[36] = {
-            0, 1, 2,
-            1, 3, 2,
-            1, 5, 3,
-            5, 7, 3,
-            5, 4, 7,
-            4, 6, 7,
-            4, 0, 6,
-            0, 2, 6,
-            2, 3, 6,
-            3, 7, 6,
-            0, 4, 1,
-            1, 4, 5
-          };
-
-          for (int i = 0; i < 12; ++i)
-          {
-            cells->InsertNextCell(3);
-            // Clockwise convention for vtkClipConvexPolyData
-            cells->InsertCellPoint(tris[i * 3]);
-            cells->InsertCellPoint(tris[i * 3 + 2]);
-            cells->InsertCellPoint(tris[i * 3 + 1]);
-          }
-
-          boxSource->SetPoints(points);
-          boxSource->SetPolys(cells);
-        }
+        BuildVolumeBoundsBoxPolyData(boxSource, this->ModelBounds);
 
         // Clip bounding box against near plane
         vtkNew<vtkMatrix4x4> dataToWorld;
