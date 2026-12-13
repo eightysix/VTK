@@ -733,6 +733,13 @@ private:
     void* segCntBuf, uint32_t bufIdx, void* atlasA, void* atlasB,
     void* atlasC, int width, int height, const VolumeMapperUniforms& uniforms);
 
+  // Encode the ray-atlas raster pass (stage 1 of the segment pre-pass).
+  // Returns false if the pipeline could not be created (encoder is ended).
+  bool EncodeRayAtlasPass(void* commandBuffer, void* device, void* uniformBuf,
+    vtkRenderer* ren, vtkVolume* vol, VolumeMapperUniforms* uniforms,
+    vtkMatrix4x4* invModelMatrix, uint32_t featureMask, int width, int height,
+    void* atlasA, void* atlasB, void* atlasC);
+
   // Volume light uniforms for multi-light shading support.
   struct VolumeLightData {
     float position[4];

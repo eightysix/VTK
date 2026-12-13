@@ -9096,6 +9096,56 @@ void vtkMetalGPUVolumeRayCastMapper::EncodeSegmentBuilder(
 }
 
 //------------------------------------------------------------------------------
+bool vtkMetalGPUVolumeRayCastMapper::EncodeRayAtlasPass(
+  void* commandBufferVoid, void* deviceVoid, void* uniformBufVoid,
+  vtkRenderer* ren, vtkVolume* vol, VolumeMapperUniforms* uniforms,
+  vtkMatrix4x4* invModelMatrix, uint32_t featureMask, int width, int height,
+  void* atlasAVoid, void* atlasBVoid, void* atlasCVoid)
+{
+  id<MTLCommandBuffer> commandBuffer =
+    (__bridge id<MTLCommandBuffer>)commandBufferVoid;
+  id<MTLBuffer> uniformBuf = (__bridge id<MTLBuffer>)uniformBufVoid;
+  id<MTLTexture> atlasA = (__bridge id<MTLTexture>)atlasAVoid;
+  id<MTLTexture> atlasB = (__bridge id<MTLTexture>)atlasBVoid;
+  id<MTLTexture> atlasC = (__bridge id<MTLTexture>)atlasCVoid;
+
+  MTLRenderPassDescriptor* arpd =
+    [MTLRenderPassDescriptor renderPassDescriptor];
+  arpd.colorAttachments[0].texture = atlasA;
+  arpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+  arpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+  arpd.colorAttachments[1].texture = atlasB;
+  arpd.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+  arpd.colorAttachments[1].storeAction = MTLStoreActionStore;
+  arpd.colorAttachments[2].texture = atlasC;
+  arpd.colorAttachments[2].loadAction = MTLLoadActionDontCare;
+  arpd.colorAttachments[2].storeAction = MTLStoreActionStore;
+
+  id<MTLRenderCommandEncoder> atlasEnc =
+    [commandBuffer renderCommandEncoderWithDescriptor:arpd];
+  atlasEnc.label = @"VTK Volume Segment RayAtlas";
+  MTLViewport amvp;
+  amvp.originX = 0; amvp.originY = 0;
+  amvp.width = width; amvp.height = height;
+  amvp.znear = 0.0; amvp.zfar = 1.0;
+  [atlasEnc setViewport:amvp];
+
+  void* atlasPso = this->GetOrCreateVolumePipeline(deviceVoid,
+    static_cast<uint32_t>(VolumePipelineType::RayAtlas),
+    MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid, 1, featureMask);
+  if (!atlasPso)
+  {
+    [atlasEnc endEncoding];
+    return false;
+  }
+
+  this->BindEncoderResources(atlasEnc, uniformBuf, atlasPso, false);
+  this->DrawBlocks(atlasEnc, uniformBuf, ren, vol, uniforms, invModelMatrix);
+  [atlasEnc endEncoding];
+  return true;
+}
+
+//------------------------------------------------------------------------------
 void vtkMetalGPUVolumeRayCastMapper::DrawBlocksFullscreen(
   void* encoderVoid, void* uniformBufVoid, vtkRenderer* ren,
   vtkVolume* vtkNotUsed(vol),
@@ -10467,41 +10517,11 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
       id<MTLTexture> atlasC = (__bridge id<MTLTexture>)this->SegAtlasCTexture;
 
       // -- stage 1: ray-atlas raster --
-      MTLRenderPassDescriptor* arpd =
-        [MTLRenderPassDescriptor renderPassDescriptor];
-      arpd.colorAttachments[0].texture = atlasA;
-      arpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-      arpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-      arpd.colorAttachments[1].texture = atlasB;
-      arpd.colorAttachments[1].loadAction = MTLLoadActionDontCare;
-      arpd.colorAttachments[1].storeAction = MTLStoreActionStore;
-      arpd.colorAttachments[2].texture = atlasC;
-      arpd.colorAttachments[2].loadAction = MTLLoadActionDontCare;
-      arpd.colorAttachments[2].storeAction = MTLStoreActionStore;
-
-      id<MTLRenderCommandEncoder> atlasEnc =
-        [commandBuffer renderCommandEncoderWithDescriptor:arpd];
-      atlasEnc.label = @"VTK Volume Segment RayAtlas";
-      MTLViewport amvp;
-      amvp.originX = 0; amvp.originY = 0;
-      amvp.width = rttWidth; amvp.height = rttHeight;
-      amvp.znear = 0.0; amvp.zfar = 1.0;
-      [atlasEnc setViewport:amvp];
-
-      void* atlasPso = this->GetOrCreateVolumePipeline(mtlDevice,
-        static_cast<uint32_t>(VolumePipelineType::RayAtlas),
-        MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid, 1, featureMask);
-      if (!atlasPso)
+      if (this->EncodeRayAtlasPass((__bridge void*)commandBuffer, mtlDevice,
+            (__bridge void*)uniformBuf, ren, vol, &uniforms, invModelMatrix,
+            featureMask, rttWidth, rttHeight, (__bridge void*)atlasA,
+            (__bridge void*)atlasB, (__bridge void*)atlasC))
       {
-        [atlasEnc endEncoding];
-      }
-      else
-      {
-        this->BindEncoderResources(atlasEnc, uniformBuf, atlasPso, false);
-        this->DrawBlocks(atlasEnc, uniformBuf, ren, vol, &uniforms,
-          invModelMatrix);
-        [atlasEnc endEncoding];
-
         // -- stage 2: segment builder --
         this->EncodeSegmentBuilder((__bridge void*)commandBuffer,
           (__bridge void*)uniformBuf, (__bridge void*)segCntBuf, bufIdx,
@@ -10913,50 +10933,33 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
           getenv("VTK_METAL_TEST_MM_SEG_ATLAS_NODRAW") != nullptr;
         if (!segSkipAtlas)
         {
-        MTLRenderPassDescriptor* arpd =
-          [MTLRenderPassDescriptor renderPassDescriptor];
-        arpd.colorAttachments[0].texture = atlasA;
-        arpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-        arpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-        arpd.colorAttachments[1].texture = atlasB;
-        arpd.colorAttachments[1].loadAction = MTLLoadActionDontCare;
-        arpd.colorAttachments[1].storeAction = MTLStoreActionStore;
-        arpd.colorAttachments[2].texture = atlasC;
-        arpd.colorAttachments[2].loadAction = MTLLoadActionDontCare;
-        arpd.colorAttachments[2].storeAction = MTLStoreActionStore;
-
-        if (segAtlasNoDraw)
-        {
-          // TEMP-DIAG §35.14: pass + barriers only, no geometry, no PSO.
-          id<MTLRenderCommandEncoder> emptyEnc =
-            [commandBuffer renderCommandEncoderWithDescriptor:arpd];
-          [emptyEnc endEncoding];
+          if (segAtlasNoDraw)
+          {
+            // TEMP-DIAG §35.14: pass + barriers only, no geometry, no PSO.
+            MTLRenderPassDescriptor* arpd =
+              [MTLRenderPassDescriptor renderPassDescriptor];
+            arpd.colorAttachments[0].texture = atlasA;
+            arpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            arpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            arpd.colorAttachments[1].texture = atlasB;
+            arpd.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+            arpd.colorAttachments[1].storeAction = MTLStoreActionStore;
+            arpd.colorAttachments[2].texture = atlasC;
+            arpd.colorAttachments[2].loadAction = MTLLoadActionDontCare;
+            arpd.colorAttachments[2].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> emptyEnc =
+              [commandBuffer renderCommandEncoderWithDescriptor:arpd];
+            [emptyEnc endEncoding];
+          }
+          else if (!this->EncodeRayAtlasPass((__bridge void*)commandBuffer,
+                     mtlDevice, (__bridge void*)uniformBuf, ren, vol,
+                     &uniforms, invModelMatrix, featureMask, renderWidth,
+                     renderHeight, (__bridge void*)atlasA,
+                     (__bridge void*)atlasB, (__bridge void*)atlasC))
+          {
+            return;
+          }
         }
-        else
-        {
-        id<MTLRenderCommandEncoder> atlasEnc =
-          [commandBuffer renderCommandEncoderWithDescriptor:arpd];
-        atlasEnc.label = @"VTK Volume Segment RayAtlas";
-        MTLViewport amvp;
-        amvp.originX = 0; amvp.originY = 0;
-        amvp.width = renderWidth; amvp.height = renderHeight;
-        amvp.znear = 0.0; amvp.zfar = 1.0;
-        [atlasEnc setViewport:amvp];
-
-        void* atlasPso = this->GetOrCreateVolumePipeline(mtlDevice,
-          static_cast<uint32_t>(VolumePipelineType::RayAtlas),
-          MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid, 1, featureMask);
-        if (!atlasPso)
-        {
-          [atlasEnc endEncoding];
-          return;
-        }
-        this->BindEncoderResources(atlasEnc, uniformBuf, atlasPso, false);
-        this->DrawBlocks(atlasEnc, uniformBuf, ren, vol, &uniforms,
-          invModelMatrix);
-        [atlasEnc endEncoding];
-        } // segAtlasNoDraw
-        } // segSkipAtlas
 
         // -- stage 2: segment builder --
         this->EncodeSegmentBuilder((__bridge void*)commandBuffer,
