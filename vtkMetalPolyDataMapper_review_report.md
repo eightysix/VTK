@@ -323,14 +323,36 @@ The second-pass critique correctly caught the `VTK_POINTS` false positive and th
 
 ## 11. Remediation Status
 
-**Last updated:** 2026-12-13 · **Status: Analysis complete, no code changes applied yet.**
+**Last updated:** 2026-12-13 · **Status: Phase 0 complete; Phase 1 nearly complete (P1-6 deferred); selected Phase 2/3 items applied.**
 
 | Phase | Scope | State |
 | --- | --- | --- |
-| Phase 0 | P0-1 … P0-5 | Pending |
-| Phase 1 | P1-1 … P1-11 | Pending |
-| Phase 2 | P2-1 … P2-7 | Pending |
-| Phase 3 | P3 hygiene | Pending |
+| Phase 0 | P0-1 … P0-5 | Applied & verified (module 16/16, core 175/175, volume 97/97) |
+| Phase 1 | P1-1 … P1-11 | Applied except P1-6 (verified same suites) |
+| Phase 2 | P2-1 … P2-7 | Partial: P2-2 (library key), P2-4, P2-5 applied; rest pending |
+| Phase 3 | P3 hygiene | Partial: duplicate include, MTime types, `new[]`→`vector`, strict-aliasing cast applied; rest pending |
+
+**Phase 0 changes applied:**
+- P0-1: `CellColorTexture` upload now zero-initializes the full tile region before `replaceRegion:`.
+- P0-2: `PerRendererActorUniforms` now multi-buffers (up to 3 slots) the packed uniform region so in-flight frames are not clobbered. It reuses the current slot when the frame that last wrote it has completed, rotating only while a frame is still in flight — this avoids the ~3% uniform working-set cost measured on the draw-call-bound `CpxActorHi` scene with unconditional rotation.
+- P0-3: Added `MetalErrorDescription(NSError*)` null-safe helper and routed all 18 error-logging sites through it.
+- P0-4: `EnsurePipelineStates` releases `fullConsts` on the shader-function failure path.
+- P0-5: `BuildUniformLayout` aligns slots to 256 B (safe superset for Mac2 32 B / Apple 4 B / Simulator 256 B).
+
+**Phase 1 changes applied:**
+- P1-1: GPU tessellation/extraction and CPU polygon/strip loops no longer abort on degenerate cells; per-cell gid/index slots are preserved for degenerate cells so cell ids stay aligned.
+- P1-2: 1px point pass now draws via the vert-point connectivity as an index buffer.
+- P1-3: Added fragment clip-plane binds to shaped vertex dots and edge tubes.
+- P1-4: Normals/TCoords/tangents read via `vtkDataArray` (double arrays honored) and `GetTuple3` guards >3-component arrays.
+- P1-5: `r.diffuse` rewrite parenthesizes the RHS and guards a zero diffuse intensity.
+- P1-7: Edge-tube pipeline selection honors `GetLineJoin() == MiterJoin`.
+- P1-8: Bundle validity now tracks `SurfaceFeatureMask`, light count/type, effective shader library, and `vtkShaderProperty` MTime.
+- P1-9: Positional lights use `GetTransformedPosition()` consistently with the direction.
+- P1-10: `extent[4]` honored; unsupported-texture error logged once; border color resolved from the same texture selection as the upload.
+- P1-11: `ComputeLineScopes` advances past the body and gives kernel bodies a non-top-level scope.
+- **P1-6 deferred:** merging explicit `Lines` with GPU wireframe tessellation requires combining two line buffers; left for a focused follow-up to avoid destabilizing the line path.
+
+**Phase 2/3 changes applied:** full-width shader-library pipeline key (P2-2 key truncation), hoisted `normals.reserve` (P2-4), nil-guarded `uniformSlotOf` inserts (P2-5), removed duplicate `<unordered_map>` include, `vtkMTimeType` MTime fields, `std::vector` texture staging (P3), and replaced the strict-aliasing `reinterpret_cast<int*>` clip-plane write with `memcpy` (P3).
 
 **Notes for implementation:**
 - Apply the Phase 1 `bundleValid` additions **together with or before** the Phase 2 actor/property-MTime decoupling, or the performance fix will introduce stale-bundle regressions for backface property and `SurfaceFeatureMask` changes.

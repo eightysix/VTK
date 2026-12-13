@@ -51,7 +51,6 @@
 
 #include <map>
 #include <vector>
-#include <unordered_map>
 #include <cmath>
 #include <variant>
 #include <utility>
@@ -108,11 +107,39 @@ inline EdgeKey MakeEdgeKey(vtkIdType a, vtkIdType b)
     return EdgeKey{ a, b };
 }
 
+// Read the first three components of a tuple into out[3], zero-filling any
+// components the array does not provide. Unlike GetTuple into a fixed 3-element
+// buffer this cannot overflow when the array has more than three components.
+inline void GetTuple3(vtkDataArray* array, vtkIdType tuple, double out[3])
+{
+    out[0] = out[1] = out[2] = 0.0;
+    if (!array)
+    {
+        return;
+    }
+    const int ncomp = array->GetNumberOfComponents();
+    const double* src = array->GetTuple(tuple);
+    const int n = std::min(ncomp, 3);
+    for (int c = 0; c < n; ++c)
+    {
+        out[c] = src[c];
+    }
+}
+
 bool CommitAndWaitForCompletion(id<MTLCommandBuffer> cmdBuf)
 {
     [cmdBuf commit];
     [cmdBuf waitUntilCompleted];
     return cmdBuf.status == MTLCommandBufferStatusCompleted;
+}
+
+// NSError's localizedDescription is nil when no error was set (e.g. a failed
+// newFunctionWithName: that did not populate NSError). Streaming the resulting
+// nullptr into vtkErrorMacro -> strlen(nullptr) crashes on libc++, so always
+// return a valid C string.
+const char* MetalErrorDescription(NSError* error)
+{
+    return error ? [[error localizedDescription] UTF8String] : "unknown Metal error";
 }
 
 // ---------------------------------------------------------------------------
@@ -206,24 +233,32 @@ static std::vector<ShaderScope> ComputeLineScopes(const std::string& source)
     }
 
     ShaderScope funcScope = ShaderScope::Other;
+    bool isFunctionHeader = false;
     if (t.compare(0, 7, "vertex ") == 0)
     {
       funcScope = ShaderScope::Vertex;
+      isFunctionHeader = true;
     }
     else if (t.compare(0, 9, "fragment ") == 0)
     {
       funcScope = ShaderScope::Fragment;
+      isFunctionHeader = true;
     }
     else if (t.compare(0, 7, "kernel ") == 0)
     {
+      // Kernels are neither vertex nor fragment scope. Mark their bodies as
+      // Other (not TopLevel) so top-level replacements are not injected into
+      // compute kernel bodies.
       funcScope = ShaderScope::Other;
+      isFunctionHeader = true;
     }
     else if (t.compare(0, 7, "inline ") == 0 && pending != ShaderScope::TopLevel)
     {
       funcScope = pending;
+      isFunctionHeader = true;
     }
 
-    if (funcScope != ShaderScope::Other || pending != ShaderScope::TopLevel)
+    if (isFunctionHeader || pending != ShaderScope::TopLevel)
     {
       // A function header starts here (it may span multiple lines). Find the
       // line holding the `{` that opens the body, then mark every line through
@@ -236,7 +271,8 @@ static std::vector<ShaderScope> ComputeLineScopes(const std::string& source)
       if (body < n)
       {
         int depth = 0;
-        for (size_t li = body; li < n; ++li)
+        size_t li = body;
+        for (; li < n; ++li)
         {
           scopes[li] = funcScope;
           for (char c : lines[li])
@@ -255,7 +291,9 @@ static std::vector<ShaderScope> ComputeLineScopes(const std::string& source)
             break;
           }
         }
-        i = body;
+        // Skip past the whole body instead of rewinding to the opening brace,
+        // so we do not re-scan function interiors as top-level candidates.
+        i = li;
       }
     }
     pending = ShaderScope::TopLevel;
@@ -523,18 +561,22 @@ static void TranslateGlslToMsl(std::string& code, uint32_t scopeMask,
     // final GL color uses X directly. MSL applies the intensity at the end
     // (m.diffuseColor.w * totalDiffuse), so divide X back out to reproduce GL.
     size_t assign = 0;
-    while ((assign = code.find("r.diffuse = ", assign)) != std::string::npos)
+    static const char kDiffuseAssign[] = "r.diffuse = ";
+    while ((assign = code.find(kDiffuseAssign, assign)) != std::string::npos)
     {
-      const size_t semi = code.find(';', assign);
-      if (semi != std::string::npos)
-      {
-        code.insert(semi, " / m.diffuseColor.w");
-        assign = semi + std::string(" / m.diffuseColor.w").size();
-      }
-      else
+      const size_t rhs = assign + sizeof(kDiffuseAssign) - 1;
+      const size_t semi = code.find(';', rhs);
+      if (semi == std::string::npos)
       {
         break;
       }
+      // Parenthesize the whole RHS so the division is not captured by the
+      // lowest-precedence operator in the expression, and guard the divisor
+      // against a zero diffuse intensity (final MSL multiply yields 0 then).
+      const std::string expr = code.substr(rhs, semi - rhs);
+      const std::string replacement = "(" + expr + ") / max(m.diffuseColor.w, 1e-6)";
+      code.replace(rhs, semi - rhs, replacement);
+      assign = rhs + replacement.size();
     }
   }
 
@@ -547,6 +589,32 @@ static void TranslateGlslToMsl(std::string& code, uint32_t scopeMask,
   {
     ReplaceWord(code, tp.first, tp.second, /*skipDotQualified=*/false);
   }
+}
+
+// Select the diffuse texture the mapper samples for an actor: the batch/block
+// texture override, else the actor texture, else the first non-PBR named
+// property texture (matching the GL mapper's routing of named 2D textures
+// through the diffuse sampler). Shared by UpdateActorTexture (upload) and
+// UpdateMaterialUniforms (ClampToBorder color) so both agree on the source.
+static vtkTexture* SelectActorDiffuseTexture(vtkActor* actor, vtkTexture* blockTexture)
+{
+  vtkTexture* texture = blockTexture ? blockTexture : (actor ? actor->GetTexture() : nullptr);
+  if (!texture && actor && actor->GetProperty())
+  {
+    const auto& propTextures = actor->GetProperty()->GetAllTextures();
+    for (const auto& pt : propTextures)
+    {
+      if (pt.second && pt.first != "albedoTex" && pt.first != "normalTex" &&
+        pt.first != "materialTex" && pt.first != "brdfTex" &&
+        pt.first != "emissiveTex" && pt.first != "anisotropyTex" &&
+        pt.first != "coatNormalTex" && pt.first != "colortexture")
+      {
+        texture = pt.second;
+        break;
+      }
+    }
+  }
+  return texture;
 }
 
 // Build the MSL source compiled for a custom-shader actor: the shared template
@@ -850,11 +918,11 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
   // directional/camera, 2 point, 3 spot), baked like the count so the
   // single-light surface pipelines fold the per-fragment type dispatch.
   int SurfaceLightType = 1;
-  // TriangleSurfacePipelines is keyed by (feature mask | light count | light
-  // type) in the low 32 bits and the effective shader library pointer in the
-  // high 32 bits, so actors with different custom shaders (different
-  // vtkShaderProperty replacements) get distinct surface pipelines.
-  std::map<uint64_t, id<MTLRenderPipelineState>> TriangleSurfacePipelines;
+  // TriangleSurfacePipelines is keyed by the effective shader library pointer
+  // (full width) plus (feature mask | light count | light type), so actors with
+  // different custom shaders (different vtkShaderProperty replacements) get
+  // distinct surface pipelines without truncating the 64-bit library pointer.
+  std::map<std::pair<uintptr_t, uint64_t>, id<MTLRenderPipelineState>> TriangleSurfacePipelines;
 
   // Custom shader support: the shader library the specialized surface
   // pipelines are compiled from. Equals the shared library when the current
@@ -870,7 +938,7 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
   id<MTLSamplerState> ActorSampler = nil;
   id<MTLTexture> DefaultTexture = nil;   // 1x1 white fallback
   id<MTLSamplerState> DefaultSampler = nil;
-  vtkIdType CachedTextureMTime = 0;
+  vtkMTimeType CachedTextureMTime = 0;
   // Per-block texture override (set by vtkMetalBatchedPolyDataMapper). Takes
   // precedence over the actor's texture in UpdateActorTexture.
   vtkSmartPointer<vtkTexture> BlockTexture;
@@ -1013,7 +1081,7 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
   std::unordered_map<std::string, id<MTLBuffer>> ExtraAttributeBuffers;
   std::unordered_map<std::string, int> ExtraAttributeComponentCounts;
 
-  vtkIdType CachedInputMTime = 0;
+  vtkMTimeType CachedInputMTime = 0;
   int CachedRepresentation = -1;
   bool CachedEdgeVisibility = false;  // P2-2B: track edge visibility changes
   float CachedLineWidth = -1.0f;     // P3-3A: track line width changes
@@ -1183,7 +1251,27 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
   // update per stage) instead of twelve individual set*Buffer calls.
   struct PerRendererActorUniforms
   {
+    // Multi-buffered packed uniform regions. The renderer commits command
+    // buffers without waiting for GPU completion and the compositor keeps a few
+    // drawables in flight, so rewriting a single StorageModeShared buffer each
+    // frame can clobber uniforms a live frame is still reading. Keep up to
+    // kBufferCount slots, but only rotate when the slot currently in use is
+    // still referenced by an in-flight command buffer: in steady state (GPU
+    // keeps up) the same slot is reused, avoiding the cache-footprint cost of
+    // touching several buffers every frame. The current slot is exposed as
+    // `Buffer` so the existing bind/replay paths keep working.
+    static constexpr int kBufferCount = 3;
+    id<MTLBuffer> Buffers[kBufferCount] = { nil, nil, nil };
+    // Command buffer that last wrote each slot (retained). A slot is reusable
+    // once its command buffer has completed (or errored): the GPU is no longer
+    // reading its contents.
+    id<MTLCommandBuffer> SlotCommandBuffer[kBufferCount] = { nil, nil, nil };
     id<MTLBuffer> Buffer = nil;
+    int BufferIndex = 0;
+    // Identity of the command buffer (frame) that last advanced the ring. Every
+    // pass within one frame shares the renderer's command buffer, so the slot
+    // is selected once per frame rather than once per pass.
+    id<MTLCommandBuffer> FrameCommandBuffer = nil;
 
     // Cache of the per-(renderer, actor) scene-uniform model and normal
     // matrices so the double-precision matrix math in RenderPiece does not run
@@ -1199,9 +1287,58 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
     float NormalViewRot[9] = {};
     float NormalMat[9] = {};
 
+    bool SlotFree(int idx) const
+    {
+      id<MTLCommandBuffer> cb = this->SlotCommandBuffer[idx];
+      return cb == nil || cb.status >= MTLCommandBufferStatusCompleted;
+    }
+
+    // Select this frame's uniform slot, (re)allocate it if needed, and return
+    // it to write and bind. Reuses the current slot when the frame that last
+    // wrote it has completed; only rotates (round-robin to a free slot) while a
+    // prior frame is still in flight.
+    id<MTLBuffer> BeginFrame(id<MTLDevice> dev, NSUInteger length,
+      id<MTLCommandBuffer> commandBuffer)
+    {
+      if (commandBuffer != this->FrameCommandBuffer)
+      {
+        if (!this->SlotFree(this->BufferIndex))
+        {
+          for (int n = 1; n < kBufferCount; ++n)
+          {
+            const int cand = (this->BufferIndex + n) % kBufferCount;
+            if (this->SlotFree(cand))
+            {
+              this->BufferIndex = cand;
+              break;
+            }
+          }
+        }
+        vtkMetalMRC::AssignRetained(this->FrameCommandBuffer, commandBuffer);
+        vtkMetalMRC::AssignRetained(this->SlotCommandBuffer[this->BufferIndex], commandBuffer);
+      }
+      id<MTLBuffer>& slot = this->Buffers[this->BufferIndex];
+      if (!slot)
+      {
+        vtkMetalMRC::AssignConsumed(slot,
+          [dev newBufferWithLength:length options:MTLResourceStorageModeShared]);
+      }
+      this->Buffer = slot;
+      return slot;
+    }
+
     void Release()
     {
-      vtkMetalMRC::ReleaseAndNil(Buffer);
+      for (auto& b : this->Buffers)
+      {
+        vtkMetalMRC::ReleaseAndNil(b);
+      }
+      for (auto& cb : this->SlotCommandBuffer)
+      {
+        vtkMetalMRC::ReleaseAndNil(cb);
+      }
+      this->Buffer = nil;
+      vtkMetalMRC::ReleaseAndNil(this->FrameCommandBuffer);
     }
   };
 
@@ -1235,11 +1372,15 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
       272, 176, 528, 32, 32, 16, 112, 16, 16, 16, 16, 16
     };
     NSUInteger off = 0;
+    // Metal's minimum constant-buffer offset alignment is 4 B on Apple GPUs but
+    // 32 B on Mac2 (Intel/AMD) and 256 B on the iOS Simulator; align to 256 B as
+    // a safe superset for every device family.
+    constexpr NSUInteger kUniformSlotAlignment = 256;
     for (int i = 0; i < kUniformSlotCount; ++i)
     {
       this->UniformSlotOffsets[i] = off;
       NSUInteger len = shared[i] ? (NSUInteger)[shared[i] length] : kDefaultSlotSizes[i];
-      off += (len + 15u) & ~(NSUInteger)15u;
+      off += (len + (kUniformSlotAlignment - 1u)) & ~(kUniformSlotAlignment - 1u);
     }
     this->UniformRegionBytes = off;
     this->UniformLayoutBuilt = true;
@@ -1266,7 +1407,7 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
 
   // Bundle validity tracking — detects when the bundle needs rebuilding.
   // Bundle is valid only when ALL of these match the values at bundle creation time.
-  vtkIdType BundleGeometryMTime = 0;
+  vtkMTimeType BundleGeometryMTime = 0;
   int BundleRepresentation = -1;
   bool BundleEdgeVisibility = false;
   float BundleLineWidth = -1.0f;
@@ -1295,6 +1436,18 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
   // shaders when the property lighting flag changes), so the bundle must be
   // rebuilt when this flips.
   bool BundleLighting = false;
+
+  // Surface specialization key: the feature mask (includes the coincident
+  // depth-offset bit), the baked light count/type, and the effective shader
+  // library pointer all select the specialized surface pipeline at rebuild
+  // time. None of them bump the mapper/actor MTime, so the bundle validity
+  // check must compare them directly to avoid replaying a stale pipeline.
+  uint32_t BundleSurfaceFeatureMask = 0;
+  int BundleSurfaceLightCount = -1;
+  int BundleSurfaceLightType = -1;
+  id<MTLLibrary> BundleEffectiveShaderLibrary = nil;
+  // vtkShaderProperty is not part of vtkActor::GetMTime, so track it directly.
+  vtkMTimeType BundleShaderPropertyMTime = 0;
 
   vtkMTimeType BundleExtraAttributesMTime = 0;
 
@@ -1527,6 +1680,11 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
     CachedExtraAttributesMTime = 0;
     CachedBatchOverrideMTime = 0;
     BundleBatchOverrideMTime = 0;
+    BundleSurfaceFeatureMask = 0;
+    BundleSurfaceLightCount = -1;
+    BundleSurfaceLightType = -1;
+    BundleEffectiveShaderLibrary = nil;
+    BundleShaderPropertyMTime = 0;
     CachedScalarMTime = 0;
     CachedActorMTime = 0;
   }
@@ -1839,18 +1997,24 @@ void vtkMetalPolyDataMapper::RebuildRenderBundle(
   // actor)'s copy at replay time. Only non-nil buffers are mapped (the record
   // sites below also guard on nil).
   std::map<id<MTLBuffer>, int> uniformSlotOf;
-  uniformSlotOf[this->Internals->SceneUniformBuffer] = this->Internals->kUniformScene;
-  uniformSlotOf[this->Internals->MaterialUniformBuffer] = this->Internals->kUniformMaterial;
-  uniformSlotOf[this->Internals->LightUniformBuffer] = this->Internals->kUniformLight;
-  uniformSlotOf[this->Internals->CoincidentOffsetBuffer] = this->Internals->kUniformCoincidentOffset;
-  uniformSlotOf[this->Internals->EdgeUniformBuffer] = this->Internals->kUniformEdge;
-  uniformSlotOf[this->Internals->VertexColorBuffer] = this->Internals->kUniformVertexColor;
-  uniformSlotOf[this->Internals->ClipPlaneBuffer] = this->Internals->kUniformClipPlane;
-  uniformSlotOf[this->Internals->PropIdBuffer] = this->Internals->kUniformPropId;
-  uniformSlotOf[this->Internals->EdgeColorUniformBuffer] = this->Internals->kUniformEdgeColor;
-  uniformSlotOf[this->Internals->ThickLineLineWidthBuffer] = this->Internals->kUniformThickLineWidth;
-  uniformSlotOf[this->Internals->MiterJoinSegmentCountBuffer] = this->Internals->kUniformMiterJoinSegments;
-  uniformSlotOf[this->Internals->EdgeTubeSegmentCountBuffer] = this->Internals->kUniformEdgeTubeSegments;
+  auto mapSlot = [&uniformSlotOf](id<MTLBuffer> buffer, int slot) {
+    if (buffer)
+    {
+      uniformSlotOf[buffer] = slot;
+    }
+  };
+  mapSlot(this->Internals->SceneUniformBuffer, this->Internals->kUniformScene);
+  mapSlot(this->Internals->MaterialUniformBuffer, this->Internals->kUniformMaterial);
+  mapSlot(this->Internals->LightUniformBuffer, this->Internals->kUniformLight);
+  mapSlot(this->Internals->CoincidentOffsetBuffer, this->Internals->kUniformCoincidentOffset);
+  mapSlot(this->Internals->EdgeUniformBuffer, this->Internals->kUniformEdge);
+  mapSlot(this->Internals->VertexColorBuffer, this->Internals->kUniformVertexColor);
+  mapSlot(this->Internals->ClipPlaneBuffer, this->Internals->kUniformClipPlane);
+  mapSlot(this->Internals->PropIdBuffer, this->Internals->kUniformPropId);
+  mapSlot(this->Internals->EdgeColorUniformBuffer, this->Internals->kUniformEdgeColor);
+  mapSlot(this->Internals->ThickLineLineWidthBuffer, this->Internals->kUniformThickLineWidth);
+  mapSlot(this->Internals->MiterJoinSegmentCountBuffer, this->Internals->kUniformMiterJoinSegments);
+  mapSlot(this->Internals->EdgeTubeSegmentCountBuffer, this->Internals->kUniformEdgeTubeSegments);
 
   // Helper lambdas to record encoder commands into the bundle
   auto recordPipeline = [&commands](id<MTLRenderPipelineState> pipeline) {
@@ -2105,21 +2269,17 @@ void vtkMetalPolyDataMapper::RebuildRenderBundle(
       const bool selectorActive = (ren->GetSelector() != nullptr);
       const uint32_t drawMask = this->Internals->SurfaceFeatureMask |
         (selectorActive ? this->Internals->kSurfaceFeatureEmitIds : 0u);
-      // Key must match EnsurePipelineStates: mask in the low bits, light count
-      // in the next 4 bits, first light type in the next 2, and the effective
-      // shader library pointer in the high 32 bits (set by EnsurePipelineStates
-      // during this same RenderPiece call). The feature mask uses bits 0-9
-      // (kSurfaceFeatureLightingDisabled = 1 << 9), so the light key starts at
-      // bit 10.
+      // Key must match EnsurePipelineStates: (full shader library pointer,
+      // mask | light count << 10 | first light type << 14). The effective
+      // shader library pointer is set by EnsurePipelineStates during this same
+      // RenderPiece call.
       const uint64_t drawKey =
         static_cast<uint64_t>(drawMask |
           (static_cast<uint32_t>(this->Internals->SurfaceLightCount) << 10) |
-          (static_cast<uint32_t>(this->Internals->SurfaceLightType) << 14)) |
-        (static_cast<uint64_t>(
-           static_cast<uint32_t>(reinterpret_cast<uintptr_t>(
-             this->Internals->EffectiveShaderLibrary)))
-         << 32);
-      auto it = this->Internals->TriangleSurfacePipelines.find(drawKey);
+          (static_cast<uint32_t>(this->Internals->SurfaceLightType) << 14));
+      const auto pipelineKey = std::make_pair(
+        reinterpret_cast<uintptr_t>(this->Internals->EffectiveShaderLibrary), drawKey);
+      auto it = this->Internals->TriangleSurfacePipelines.find(pipelineKey);
       id<MTLRenderPipelineState> triPipeline =
         (it != this->Internals->TriangleSurfacePipelines.end()) ? it->second : nil;
       if (!triPipeline)
@@ -2390,6 +2550,10 @@ void vtkMetalPolyDataMapper::RebuildRenderBundle(
       {
         recordFBuf(this->Internals->VertexColorBuffer, 0, 4);
       }
+      if (this->Internals->ClipPlaneBuffer)
+      {
+        recordFBuf(this->Internals->ClipPlaneBuffer, 0, 5);
+      }
       recordDraw(MTLPrimitiveTypeTriangleStrip, 0, 4, this->Internals->PointVertexCount);
     }
     else if (this->Internals->PointPipeline)
@@ -2595,7 +2759,20 @@ void vtkMetalPolyDataMapper::RebuildRenderBundle(
       {
         recordFBuf(this->Internals->ClipPlaneBuffer, 0, 5);
       }
-      recordDraw(MTLPrimitiveTypePoint, 0, pointDrawCount);
+      // When the pass is restricted to vertex-cell points (HasVerts under a
+      // surface/wireframe representation), index into the position buffer via
+      // the vert-point connectivity so vertex_point_main fetches the actual
+      // vert-cell points instead of the first N vertices.
+      if (this->Internals->VertPointVertexCount > 0 &&
+        this->Internals->VertPointConnectivityBuffer)
+      {
+        recordIdxDraw(MTLPrimitiveTypePoint, pointDrawCount, MTLIndexTypeUInt32,
+          this->Internals->VertPointConnectivityBuffer, 0);
+      }
+      else
+      {
+        recordDraw(MTLPrimitiveTypePoint, 0, pointDrawCount);
+      }
     }
   }
 
@@ -3074,32 +3251,26 @@ void vtkMetalPolyDataMapper::RebuildRenderBundle(
   {
     // When lineWidth > 1, polygon edges render as thick tubes (matching GL's
     // fake-tube edge rendering). Per-polygon closed-loop segments let the miter
-    // join shader connect edges into continuous tubes.
+    // join shader connect edges into continuous tubes. The join pipeline is only
+    // valid for miter joins: pipelines are not released on property change, so a
+    // stale miter pipeline must not be selected after switching to round/bevel.
+    const bool lineIsMiter =
+      act->GetProperty()->GetLineJoin() == vtkProperty::LineJoinType::MiterJoin;
+    id<MTLRenderPipelineState> miterTubePipeline = lineIsMiter
+      ? (tubeLightingDisabled
+          ? this->Internals->MiterJoinLinePipelineUnlit
+          : this->Internals->MiterJoinLinePipeline)
+      : nil;
+    id<MTLRenderPipelineState> thickTubePipeline =
+      tubeLightingDisabled ? this->Internals->ThickLinePipelineUnlit
+                           : this->Internals->ThickLinePipeline;
     const bool edgeTubes =
       lineWidth > 1.0f && this->Internals->EdgeTubeSegmentCount > 0 &&
-      ((tubeLightingDisabled
-          ? this->Internals->MiterJoinLinePipelineUnlit
-          : this->Internals->MiterJoinLinePipeline) ||
-       (tubeLightingDisabled
-          ? this->Internals->ThickLinePipelineUnlit
-          : this->Internals->ThickLinePipeline));
+      (miterTubePipeline || thickTubePipeline);
 
     if (edgeTubes)
     {
-      if (tubeLightingDisabled
-            ? this->Internals->MiterJoinLinePipelineUnlit
-            : this->Internals->MiterJoinLinePipeline)
-      {
-        recordPipeline(tubeLightingDisabled
-          ? this->Internals->MiterJoinLinePipelineUnlit
-          : this->Internals->MiterJoinLinePipeline);
-      }
-      else
-      {
-        recordPipeline(tubeLightingDisabled
-          ? this->Internals->ThickLinePipelineUnlit
-          : this->Internals->ThickLinePipeline);
-      }
+      recordPipeline(miterTubePipeline ? miterTubePipeline : thickTubePipeline);
       recordVBuf(this->Internals->EdgeVertexPositionBuffer, 0, 0);
       recordVBuf(this->Internals->EdgeTubeIndexBuffer, 0, 1);
       if (this->Internals->SceneUniformBuffer)
@@ -3123,10 +3294,7 @@ void vtkMetalPolyDataMapper::RebuildRenderBundle(
       {
         recordVBuf(this->Internals->PropIdBuffer, 0, 6);
       }
-      if ((tubeLightingDisabled
-            ? this->Internals->MiterJoinLinePipelineUnlit
-            : this->Internals->MiterJoinLinePipeline) &&
-        this->Internals->EdgeTubeSegmentCountBuffer)
+      if (miterTubePipeline && this->Internals->EdgeTubeSegmentCountBuffer)
       {
         recordVBuf(this->Internals->EdgeTubeSegmentCountBuffer, 0, 7);
       }
@@ -3141,6 +3309,11 @@ void vtkMetalPolyDataMapper::RebuildRenderBundle(
       if (this->Internals->CoincidentOffsetBuffer)
       {
         recordFBuf(this->Internals->CoincidentOffsetBuffer, 0, 3);
+      }
+      // P1-3: the thick/miter fragment shader reads clip planes from buffer(5).
+      if (this->Internals->ClipPlaneBuffer)
+      {
+        recordFBuf(this->Internals->ClipPlaneBuffer, 0, 5);
       }
       recordCull(MTLCullModeNone);
       recordDraw(MTLPrimitiveTypeTriangleStrip, 0, 4,
@@ -3248,6 +3421,14 @@ void vtkMetalPolyDataMapper::RebuildRenderBundle(
   this->Internals->BundleLighting = act->GetProperty()->GetLighting();
   this->Internals->BundleExtraAttributesMTime = extraMTime;
   this->Internals->BundleBatchOverrideMTime = batchOverrideMTime;
+  this->Internals->BundleSurfaceFeatureMask = this->Internals->SurfaceFeatureMask;
+  this->Internals->BundleSurfaceLightCount = this->Internals->SurfaceLightCount;
+  this->Internals->BundleSurfaceLightType = this->Internals->SurfaceLightType;
+  this->Internals->BundleEffectiveShaderLibrary = this->Internals->EffectiveShaderLibrary;
+  {
+    vtkShaderProperty* sp = act ? act->GetShaderProperty() : nullptr;
+    this->Internals->BundleShaderPropertyMTime = sp ? sp->GetMTime() : 0;
+  }
 
   // Precompute the uniform-bind batching table for replay (the scan was
   // previously repeated on every ReplayRenderBundle call). A shader index can
@@ -3519,7 +3700,7 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
     const bool selectingPoints =
       sel && sel->GetFieldAssociation() == vtkDataObject::FIELD_ASSOCIATION_POINTS;
 
-    vtkIdType currentMTime = input->GetMTime();
+    vtkMTimeType currentMTime = input->GetMTime();
     vtkMTimeType extraMTime = this->ExtraAttributesMTime.GetMTime();
     int representation = act->GetProperty()->GetRepresentation();
     bool edgeVisibility = act->GetProperty()->GetEdgeVisibility();
@@ -4270,16 +4451,11 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
     if (auto* uniforms = this->Internals->GetRendererActorUniforms(ren, act))
     {
       this->Internals->BuildUniformLayout();
-      id<MTLBuffer>& target = uniforms->Buffer;
-      if (!target)
-      {
-        vtkMetalMRC::AssignConsumed(target,
-          [device newBufferWithLength:this->Internals->UniformRegionBytes
-                              options:MTLResourceStorageModeShared]);
-      }
-      char* dst = static_cast<char*>([target contents]);
+      id<MTLBuffer> target = uniforms->BeginFrame(device, this->Internals->UniformRegionBytes,
+        (__bridge id<MTLCommandBuffer>)renWin->GetCurrentCommandBuffer());
+      char* dst = target ? static_cast<char*>([target contents]) : nullptr;
       auto syncSlot = [&](int slot, id<MTLBuffer> shared) {
-        if (!shared)
+        if (!dst || !shared)
         {
           return;
         }
@@ -4291,7 +4467,7 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
       syncSlot(this->Internals->kUniformLight, this->Internals->LightUniformBuffer);
       syncSlot(this->Internals->kUniformCoincidentOffset, this->Internals->CoincidentOffsetBuffer);
       syncSlot(this->Internals->kUniformEdge, this->Internals->EdgeUniformBuffer);
-      if (DebugEdgeEnabled())
+      if (dst && DebugEdgeEnabled())
       {
         float* ec = reinterpret_cast<float*>(
           dst + this->Internals->UniformSlotOffsets[this->Internals->kUniformEdge]);
@@ -4332,6 +4508,8 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
     // selector is active (selector passes need the RGBA32Uint IDs attachment),
     // so the bundle must be rebuilt when that state flips.
     bool currentSelectorActive = (ren->GetSelector() != nullptr);
+    vtkShaderProperty* shaderProperty = act->GetShaderProperty();
+    const vtkMTimeType shaderPropertyMTime = shaderProperty ? shaderProperty->GetMTime() : 0;
 
     bool bundleValid =
         this->Internals->Bundle.Valid &&
@@ -4355,7 +4533,12 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
         this->Internals->BundleFrontfaceCulling == frontfaceCulling &&
         this->Internals->BundleLighting == act->GetProperty()->GetLighting() &&
         this->Internals->BundleExtraAttributesMTime == extraMTime &&
-        this->Internals->BundleBatchOverrideMTime == batchOverrideMTime;
+        this->Internals->BundleBatchOverrideMTime == batchOverrideMTime &&
+        this->Internals->BundleSurfaceFeatureMask == this->Internals->SurfaceFeatureMask &&
+        this->Internals->BundleSurfaceLightCount == this->Internals->SurfaceLightCount &&
+        this->Internals->BundleSurfaceLightType == this->Internals->SurfaceLightType &&
+        this->Internals->BundleEffectiveShaderLibrary == this->Internals->EffectiveShaderLibrary &&
+        this->Internals->BundleShaderPropertyMTime == shaderPropertyMTime;
 
     // P1-4: Disable bundle caching during peel passes to avoid stale texture bindings
     const bool allowBundleCaching = (currentPeelMode == 0 && !currentOITActive);
@@ -4618,17 +4801,17 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
   bool edgeVisibility = actor ? actor->GetProperty()->GetEdgeVisibility() : false;
 
   vtkPointData* pd = polydata->GetPointData();
-  vtkFloatArray* normalArray = nullptr;
+  vtkDataArray* normalArray = nullptr;
   if (pd->GetNormals())
   {
-    normalArray = vtkFloatArray::SafeDownCast(pd->GetNormals());
+    normalArray = pd->GetNormals();
   }
 
   // P5-5A: texture coordinate array
-  vtkFloatArray* tcoordArray = nullptr;
+  vtkDataArray* tcoordArray = nullptr;
   if (pd->GetTCoords())
   {
-    tcoordArray = vtkFloatArray::SafeDownCast(pd->GetTCoords());
+    tcoordArray = pd->GetTCoords();
   }
 
   // P1-1A/1B: MapScalars early so both triangle and line paths can use the result.
@@ -4868,15 +5051,26 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
       vtkIdType npts;
       const vtkIdType* pts;
       polys->InitTraversal();
-      while (polys->GetNextCell(npts, pts) && npts >= 3)
+      while (polys->GetNextCell(npts, pts))
       {
-        for (vtkIdType i = 0; i < npts; ++i)
+        if (npts >= 3)
         {
-          polyConn.push_back(static_cast<uint32_t>(pts[i]));
+          for (vtkIdType i = 0; i < npts; ++i)
+          {
+            polyConn.push_back(static_cast<uint32_t>(pts[i]));
+          }
+          polyOff.push_back(polyOff.back() + static_cast<uint32_t>(npts));
+          polyPrimCounts.push_back(static_cast<uint32_t>(numTris));
+          numTris += (npts - 2);
         }
-        polyOff.push_back(polyOff.back() + static_cast<uint32_t>(npts));
-        polyPrimCounts.push_back(static_cast<uint32_t>(numTris));
-        numTris += (npts - 2);
+        else
+        {
+          // Degenerate cell: contributes no triangles but still needs an
+          // offset/primitive-count slot so the kernel's per-cell gid mapping
+          // (and the emitted cell ids) stays aligned with the input cells.
+          polyOff.push_back(polyOff.back());
+          polyPrimCounts.push_back(static_cast<uint32_t>(numTris));
+        }
       }
       polyPrimCounts.push_back(static_cast<uint32_t>(numTris));
 
@@ -5020,22 +5214,31 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
         vtkIdType npts;
         const vtkIdType* pts;
         polys->InitTraversal();
-        while (polys->GetNextCell(npts, pts) && npts >= 3)
+        while (polys->GetNextCell(npts, pts))
         {
-          for (vtkIdType i = 0; i < npts; ++i)
+          if (npts >= 3)
           {
-            eConn.push_back(static_cast<uint32_t>(pts[i]));
-          }
-          eOff.push_back(eOff.back() + static_cast<uint32_t>(npts));
-          ePrimCounts.push_back(static_cast<uint32_t>(numEdges));
-          // Count only user-flagged edges so the kernel's primitiveCounts
-          // offsets stay consistent with the filtered output.
-          for (vtkIdType i = 0; i < npts; ++i)
-          {
-            if (pointEdgeFlag(pts[i]))
+            for (vtkIdType i = 0; i < npts; ++i)
             {
-              ++numEdges;
+              eConn.push_back(static_cast<uint32_t>(pts[i]));
             }
+            eOff.push_back(eOff.back() + static_cast<uint32_t>(npts));
+            ePrimCounts.push_back(static_cast<uint32_t>(numEdges));
+            // Count only user-flagged edges so the kernel's primitiveCounts
+            // offsets stay consistent with the filtered output.
+            for (vtkIdType i = 0; i < npts; ++i)
+            {
+              if (pointEdgeFlag(pts[i]))
+              {
+                ++numEdges;
+              }
+            }
+          }
+          else
+          {
+            // Degenerate cell: keep a per-cell slot so gid/cell-id mapping holds.
+            eOff.push_back(eOff.back());
+            ePrimCounts.push_back(static_cast<uint32_t>(numEdges));
           }
         }
         ePrimCounts.push_back(static_cast<uint32_t>(numEdges));
@@ -5152,22 +5355,31 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
       vtkIdType npts;
       const vtkIdType* pts;
       polys->InitTraversal();
-      while (polys->GetNextCell(npts, pts) && npts >= 3)
+      while (polys->GetNextCell(npts, pts))
       {
-        for (vtkIdType i = 0; i < npts; ++i)
+        if (npts >= 3)
         {
-          wConn.push_back(static_cast<uint32_t>(pts[i]));
-        }
-        wOff.push_back(wOff.back() + static_cast<uint32_t>(npts));
-        wPrimCounts.push_back(static_cast<uint32_t>(numEdges));
-        // Count only user-flagged edges so the kernel's primitiveCounts
-        // offsets stay consistent with the filtered output.
-        for (vtkIdType i = 0; i < npts; ++i)
-        {
-          if (pointEdgeFlag(pts[i]))
+          for (vtkIdType i = 0; i < npts; ++i)
           {
-            ++numEdges;
+            wConn.push_back(static_cast<uint32_t>(pts[i]));
           }
+          wOff.push_back(wOff.back() + static_cast<uint32_t>(npts));
+          wPrimCounts.push_back(static_cast<uint32_t>(numEdges));
+          // Count only user-flagged edges so the kernel's primitiveCounts
+          // offsets stay consistent with the filtered output.
+          for (vtkIdType i = 0; i < npts; ++i)
+          {
+            if (pointEdgeFlag(pts[i]))
+            {
+              ++numEdges;
+            }
+          }
+        }
+        else
+        {
+          // Degenerate cell: keep a per-cell slot so gid/cell-id mapping holds.
+          wOff.push_back(wOff.back());
+          wPrimCounts.push_back(static_cast<uint32_t>(numEdges));
         }
       }
       wPrimCounts.push_back(static_cast<uint32_t>(numEdges));
@@ -5434,15 +5646,24 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
         vtkIdType npts;
         const vtkIdType* pts;
         lines->InitTraversal();
-        while (lines->GetNextCell(npts, pts) && npts >= 2)
+        while (lines->GetNextCell(npts, pts))
         {
-          for (vtkIdType i = 0; i < npts; ++i)
+          if (npts >= 2)
           {
-            lConn.push_back(static_cast<uint32_t>(pts[i]));
+            for (vtkIdType i = 0; i < npts; ++i)
+            {
+              lConn.push_back(static_cast<uint32_t>(pts[i]));
+            }
+            lOff.push_back(lOff.back() + static_cast<uint32_t>(npts));
+            lPrimCounts.push_back(static_cast<uint32_t>(numLineSegs));
+            numLineSegs += (npts - 1);
           }
-          lOff.push_back(lOff.back() + static_cast<uint32_t>(npts));
-          lPrimCounts.push_back(static_cast<uint32_t>(numLineSegs));
-          numLineSegs += (npts - 1);
+          else
+          {
+            // Degenerate cell: keep a per-cell slot so gid/cell-id mapping holds.
+            lOff.push_back(lOff.back());
+            lPrimCounts.push_back(static_cast<uint32_t>(numLineSegs));
+          }
         }
         lPrimCounts.push_back(static_cast<uint32_t>(numLineSegs));
 
@@ -5592,6 +5813,10 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
     positions.reserve(numPolyPts * 3);
     surfaceColors.reserve(numPolyPts * 4);
     triangleUVs.reserve(numPolyPts * 2);
+    if (normalArray)
+    {
+      normals.reserve(numPolyPts * 3);
+    }
     if (useScalarLUT)
     {
       triangleScalarCoords.reserve(numPolyPts * 2);
@@ -5607,9 +5832,8 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
 
       if (normalArray)
       {
-        normals.reserve(numPolyPts * 3);
         double n[3];
-        normalArray->GetTuple(i, n);
+        GetTuple3(normalArray, i, n);
         normals.push_back(static_cast<float>(n[0]));
         normals.push_back(static_cast<float>(n[1]));
         normals.push_back(static_cast<float>(n[2]));
@@ -5627,7 +5851,7 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
       if (tcoordArray && tcoordArray->GetNumberOfTuples() > i)
       {
         double uv[3];
-        tcoordArray->GetTuple(i, uv);
+        GetTuple3(tcoordArray, i, uv);
         triangleUVs.push_back(static_cast<float>(uv[0]));
         triangleUVs.push_back(static_cast<float>(uv[1]));
       }
@@ -5729,7 +5953,7 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
     if (normalArray)
     {
       double n[3];
-      normalArray->GetTuple(v, n);
+      GetTuple3(normalArray, v, n);
       normals.push_back(static_cast<float>(n[0]));
       normals.push_back(static_cast<float>(n[1]));
       normals.push_back(static_cast<float>(n[2]));
@@ -5738,7 +5962,7 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
     if (tcoordArray && tcoordArray->GetNumberOfTuples() > v)
     {
       double uv[3];
-      tcoordArray->GetTuple(v, uv);
+      GetTuple3(tcoordArray, v, uv);
       triangleUVs.push_back(static_cast<float>(uv[0]));
       triangleUVs.push_back(static_cast<float>(uv[1]));
     }
@@ -5851,7 +6075,7 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
 
           // useIndexBuffer requires normalArray, so it's always non-null here
           double nn[3];
-          normalArray->GetTuple(tri[j], nn);
+          GetTuple3(normalArray, tri[j], nn);
           normals.push_back(static_cast<float>(nn[0]));
           normals.push_back(static_cast<float>(nn[1]));
           normals.push_back(static_cast<float>(nn[2]));
@@ -5865,7 +6089,7 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
           if (tcoordArray && tcoordArray->GetNumberOfTuples() > tri[j])
           {
             double uv[3];
-            tcoordArray->GetTuple(tri[j], uv);
+            GetTuple3(tcoordArray, tri[j], uv);
             triangleUVs.push_back(static_cast<float>(uv[0]));
             triangleUVs.push_back(static_cast<float>(uv[1]));
           }
@@ -5943,7 +6167,7 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
         if (normalArray)
         {
           double nn[3];
-          normalArray->GetTuple(tri[j], nn);
+          GetTuple3(normalArray, tri[j], nn);
           normals.push_back(static_cast<float>(nn[0]));
           normals.push_back(static_cast<float>(nn[1]));
           normals.push_back(static_cast<float>(nn[2]));
@@ -5965,7 +6189,7 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
         if (tcoordArray && tcoordArray->GetNumberOfTuples() > tri[j])
         {
           double uv[3];
-          tcoordArray->GetTuple(tri[j], uv);
+          GetTuple3(tcoordArray, tri[j], uv);
           triangleUVs.push_back(static_cast<float>(uv[0]));
           triangleUVs.push_back(static_cast<float>(uv[1]));
         }
@@ -6032,10 +6256,13 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
     vtkIdType npts;
     const vtkIdType* pts;
     polys->InitTraversal();
-    while (polys->GetNextCell(npts, pts) && npts > 0)
+    while (polys->GetNextCell(npts, pts))
     {
       if (npts < 3)
       {
+        // Degenerate cell: advance the cell id so later cells keep their true
+        // index (picking/coloring) instead of shifting by one.
+        polyCellIdx++;
         continue;
       }
       if (representation == VTK_WIREFRAME)
@@ -6088,10 +6315,12 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
     vtkIdType npts;
     const vtkIdType* pts;
     strips->InitTraversal();
-    while (strips->GetNextCell(npts, pts) && npts > 0)
+    while (strips->GetNextCell(npts, pts))
     {
       if (npts < 3)
       {
+        // Degenerate cell: advance the cell id to preserve later cells' index.
+        stripCellIdx++;
         continue;
       }
       if (representation == VTK_WIREFRAME)
@@ -6259,7 +6488,7 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
           if (normalArray)
           {
             double n[3];
-            normalArray->GetTuple(pointId, n);
+            GetTuple3(normalArray, pointId, n);
             edgeNormals.push_back(static_cast<float>(n[0]));
             edgeNormals.push_back(static_cast<float>(n[1]));
             edgeNormals.push_back(static_cast<float>(n[2]));
@@ -6279,7 +6508,7 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
           if (tcoordArray && tcoordArray->GetNumberOfTuples() > pointId)
           {
             double uv[3];
-            tcoordArray->GetTuple(pointId, uv);
+            GetTuple3(tcoordArray, pointId, uv);
             edgeUVs.push_back(static_cast<float>(uv[0]));
             edgeUVs.push_back(static_cast<float>(uv[1]));
           }
@@ -6410,7 +6639,7 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
           if (normalArray)
           {
             double n[3];
-            normalArray->GetTuple(pts[i], n);
+            GetTuple3(normalArray, pts[i], n);
             normals.push_back(static_cast<float>(n[0]));
             normals.push_back(static_cast<float>(n[1]));
             normals.push_back(static_cast<float>(n[2]));
@@ -6423,7 +6652,7 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
           if (tcoordArray && tcoordArray->GetNumberOfTuples() > pts[i])
           {
             double uv[3];
-            tcoordArray->GetTuple(pts[i], uv);
+            GetTuple3(tcoordArray, pts[i], uv);
             triangleUVs.push_back(static_cast<float>(uv[0]));
             triangleUVs.push_back(static_cast<float>(uv[1]));
           }
@@ -6471,7 +6700,7 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
             if (normalArray)
             {
               double n[3];
-              normalArray->GetTuple(pts[i], n);
+              GetTuple3(normalArray, pts[i], n);
               normals.push_back(static_cast<float>(n[0]));
               normals.push_back(static_cast<float>(n[1]));
               normals.push_back(static_cast<float>(n[2]));
@@ -6483,7 +6712,7 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
             if (tcoordArray && tcoordArray->GetNumberOfTuples() > pts[i])
             {
               double uv[3];
-              tcoordArray->GetTuple(pts[i], uv);
+              GetTuple3(tcoordArray, pts[i], uv);
               triangleUVs.push_back(static_cast<float>(uv[0]));
               triangleUVs.push_back(static_cast<float>(uv[1]));
             }
@@ -6897,7 +7126,12 @@ void vtkMetalPolyDataMapper::UploadVertexDataToMTLBuffers(void* mtlDevice,
     id<MTLTexture> cellColorTex = [device newTextureWithDescriptor:texDesc];
     if (cellColorTex)
     {
-      std::vector<unsigned char> bytes(cellColors.size());
+      // The texture is a full kCellTextureWidth x texHeight tile, but the
+      // backing color vector is only cellCount*4 entries. Zero-initialize the
+      // entire tile so replaceRegion: (which reads the full region) never
+      // over-reads the vector for non-8192-multiple primitive counts.
+      const size_t tileBytes = static_cast<size_t>(kCellTextureWidth) * texHeight * 4;
+      std::vector<unsigned char> bytes(tileBytes, 0);
       for (size_t i = 0; i < cellColors.size(); ++i)
       {
         bytes[i] = static_cast<unsigned char>(std::min(1.0f, std::max(0.0f, cellColors[i])) * 255.0f +
@@ -7112,17 +7346,17 @@ void vtkMetalPolyDataMapper::UploadVertexDataToMTLBuffers(void* mtlDevice,
     // Point normals — from polydata if available, otherwise default (0,0,1).
     // Matches WebGPU: reads point_normals SSBO indexed by point_id.
     std::vector<float> pointNormals(numPts * 3);
-    vtkFloatArray* ptNormalArray = nullptr;
+    vtkDataArray* ptNormalArray = nullptr;
     if (pd->GetNormals())
     {
-      ptNormalArray = vtkFloatArray::SafeDownCast(pd->GetNormals());
+      ptNormalArray = pd->GetNormals();
     }
     if (ptNormalArray && ptNormalArray->GetNumberOfTuples() >= numPts)
     {
       for (vtkIdType i = 0; i < numPts; ++i)
       {
         double n[3];
-        ptNormalArray->GetTuple(i, n);
+        GetTuple3(ptNormalArray, i, n);
         pointNormals[i * 3] = static_cast<float>(n[0]);
         pointNormals[i * 3 + 1] = static_cast<float>(n[1]);
         pointNormals[i * 3 + 2] = static_cast<float>(n[2]);
@@ -7221,17 +7455,17 @@ void vtkMetalPolyDataMapper::UploadVertexDataToMTLBuffers(void* mtlDevice,
     // Point tangents — from polydata if available, otherwise default (1,0,0).
     // Matches WebGPU: reads point_tangents SSBO indexed by point_id.
     std::vector<float> pointTangents(numPts * 3, 0.0f);
-    vtkFloatArray* tangentArray = nullptr;
+    vtkDataArray* tangentArray = nullptr;
     if (pd->GetTangents())
     {
-      tangentArray = vtkFloatArray::SafeDownCast(pd->GetTangents());
+      tangentArray = pd->GetTangents();
     }
     if (tangentArray && tangentArray->GetNumberOfTuples() >= numPts)
     {
       for (vtkIdType i = 0; i < numPts; ++i)
       {
         double t[3];
-        tangentArray->GetTuple(i, t);
+        GetTuple3(tangentArray, i, t);
         pointTangents[i * 3] = static_cast<float>(t[0]);
         pointTangents[i * 3 + 1] = static_cast<float>(t[1]);
         pointTangents[i * 3 + 2] = static_cast<float>(t[2]);
@@ -7256,17 +7490,17 @@ void vtkMetalPolyDataMapper::UploadVertexDataToMTLBuffers(void* mtlDevice,
     // Point UVs — from polydata if available, otherwise default (0,0).
     // Matches WebGPU: reads point_uvs SSBO indexed by point_id.
     std::vector<float> pointUVs(numPts * 2, 0.0f);
-    vtkFloatArray* uvArray = nullptr;
+    vtkDataArray* uvArray = nullptr;
     if (pd->GetTCoords())
     {
-      uvArray = vtkFloatArray::SafeDownCast(pd->GetTCoords());
+      uvArray = pd->GetTCoords();
     }
     if (uvArray && uvArray->GetNumberOfTuples() >= numPts)
     {
       for (vtkIdType i = 0; i < numPts; ++i)
       {
         double uv[3];
-        uvArray->GetTuple(i, uv);
+        GetTuple3(uvArray, i, uv);
         pointUVs[i * 2] = static_cast<float>(uv[0]);
         pointUVs[i * 2 + 1] = static_cast<float>(uv[1]);
       }
@@ -7286,7 +7520,7 @@ void vtkMetalPolyDataMapper::UploadVertexDataToMTLBuffers(void* mtlDevice,
       for (vtkIdType i = 0; i < numPts; ++i)
       {
         double uv[3];
-        uvArray->GetTuple(i, uv);
+        GetTuple3(uvArray, i, uv);
         pointColorUVs[i * 2] = static_cast<float>(uv[0]);
         pointColorUVs[i * 2 + 1] = static_cast<float>(uv[1]);
       }
@@ -7424,17 +7658,16 @@ void vtkMetalPolyDataMapper::EnsurePipelineStates(void* mtlDevice, vtkActor* act
     const uint32_t lightKeyBits =
       (static_cast<uint32_t>(this->Internals->SurfaceLightCount) << 10) |
       (static_cast<uint32_t>(this->Internals->SurfaceLightType) << 14);
-    // The effective shader library pointer rides in the high 32 bits so custom
-    // shader actors get their own surface pipelines (the shared library is the
-    // same pointer for every plain actor, so those entries are unaffected).
-    const uint64_t libKey =
-      static_cast<uint64_t>(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(surfaceLibrary)))
-      << 32;
+    // The effective shader library pointer (full width) is the first key
+    // component so custom shader actors get their own surface pipelines (the
+    // shared library is the same pointer for every plain actor).
+    const uintptr_t libPtr = reinterpret_cast<uintptr_t>(surfaceLibrary);
     const uint32_t masks[2] = { this->Internals->SurfaceFeatureMask,
       this->Internals->SurfaceFeatureMask | this->Internals->kSurfaceFeatureEmitIds };
     for (uint32_t mask : masks)
     {
-      const uint64_t key = static_cast<uint64_t>(mask | lightKeyBits) | libKey;
+      const auto key = std::make_pair(libPtr,
+        static_cast<uint64_t>(mask | lightKeyBits));
       if (this->Internals->TriangleSurfacePipelines.count(key) != 0)
       {
         continue;
@@ -7481,7 +7714,7 @@ void vtkMetalPolyDataMapper::EnsurePipelineStates(void* mtlDevice, vtkActor* act
       if (!vFunc)
       {
         vtkErrorMacro(<< "Specialized surface vertex function: "
-          << [[error localizedDescription] UTF8String]);
+          << MetalErrorDescription(error));
         [consts release];
         continue;
       }
@@ -7491,7 +7724,7 @@ void vtkMetalPolyDataMapper::EnsurePipelineStates(void* mtlDevice, vtkActor* act
       if (!fFunc)
       {
         vtkErrorMacro(<< "Specialized surface fragment function: "
-          << [[error localizedDescription] UTF8String]);
+          << MetalErrorDescription(error));
         [vFunc release];
         continue;
       }
@@ -7544,7 +7777,7 @@ void vtkMetalPolyDataMapper::EnsurePipelineStates(void* mtlDevice, vtkActor* act
       if (!pipeline)
       {
         vtkErrorMacro(<< "Specialized surface triangle pipeline: "
-          << [[error localizedDescription] UTF8String]);
+          << MetalErrorDescription(error));
       }
       else
       {
@@ -7616,6 +7849,7 @@ void vtkMetalPolyDataMapper::EnsurePipelineStates(void* mtlDevice, vtkActor* act
     {
       [triVertexFunc release];
     }
+    [fullConsts release];
     return;
   }
 
@@ -7671,7 +7905,7 @@ void vtkMetalPolyDataMapper::EnsurePipelineStates(void* mtlDevice, vtkActor* act
       [device newRenderPipelineStateWithDescriptor:pipelineDesc error:&error];
     if (!this->Internals->TrianglePipeline)
     {
-      vtkErrorMacro(<< "Triangle pipeline: " << [[error localizedDescription] UTF8String]);
+      vtkErrorMacro(<< "Triangle pipeline: " << MetalErrorDescription(error));
     }
   }
 
@@ -7687,7 +7921,7 @@ void vtkMetalPolyDataMapper::EnsurePipelineStates(void* mtlDevice, vtkActor* act
       [device newRenderPipelineStateWithDescriptor:pipelineDesc error:&error];
     if (!this->Internals->LinePipeline)
     {
-      vtkErrorMacro(<< "Line pipeline: " << [[error localizedDescription] UTF8String]);
+      vtkErrorMacro(<< "Line pipeline: " << MetalErrorDescription(error));
     }
   }
 
@@ -7762,7 +7996,7 @@ void vtkMetalPolyDataMapper::EnsurePointPipelineStates(void* mtlDevice)
         [device newRenderPipelineStateWithDescriptor:desc error:&error];
       if (!this->Internals->PointPipeline)
       {
-        vtkErrorMacro(<< "Point pipeline: " << [[error localizedDescription] UTF8String]);
+        vtkErrorMacro(<< "Point pipeline: " << MetalErrorDescription(error));
       }
       [desc release];
     }
@@ -7804,7 +8038,7 @@ void vtkMetalPolyDataMapper::EnsurePointPipelineStates(void* mtlDevice)
         [device newRenderPipelineStateWithDescriptor:desc error:&error];
       if (!this->Internals->PointShapedPipeline)
       {
-        vtkErrorMacro(<< "Point shaped pipeline: " << [[error localizedDescription] UTF8String]);
+        vtkErrorMacro(<< "Point shaped pipeline: " << MetalErrorDescription(error));
       }
       [desc release];
     }
@@ -7899,7 +8133,7 @@ void vtkMetalPolyDataMapper::EnsureEdgePipelineState(void* mtlDevice)
       [device newRenderPipelineStateWithDescriptor:desc error:&error];
     if (!this->Internals->EdgePipeline)
     {
-      vtkErrorMacro(<< "Edge pipeline: " << [[error localizedDescription] UTF8String]);
+      vtkErrorMacro(<< "Edge pipeline: " << MetalErrorDescription(error));
     }
     [desc release];
     [vertexDesc release];
@@ -8083,7 +8317,7 @@ void vtkMetalPolyDataMapper::EnsureThickLinePipelineState(void* mtlDevice, bool 
   if (!*storage)
   {
     vtkErrorMacro(<< "Thick line " << (lightingDisabled ? "unlit" : "lit")
-      << " pipeline: " << [[error localizedDescription] UTF8String]);
+      << " pipeline: " << MetalErrorDescription(error));
   }
 }
 
@@ -8122,7 +8356,7 @@ void vtkMetalPolyDataMapper::EnsureRoundCapLinePipelineState(void* mtlDevice, bo
   if (!*storage)
   {
     vtkErrorMacro(<< "Round cap line " << (lightingDisabled ? "unlit" : "lit")
-      << " pipeline: " << [[error localizedDescription] UTF8String]);
+      << " pipeline: " << MetalErrorDescription(error));
   }
 }
 
@@ -8161,7 +8395,7 @@ void vtkMetalPolyDataMapper::EnsureMiterJoinLinePipelineState(void* mtlDevice, b
   if (!*storage)
   {
     vtkErrorMacro(<< "Miter join line " << (lightingDisabled ? "unlit" : "lit")
-      << " pipeline: " << [[error localizedDescription] UTF8String]);
+      << " pipeline: " << MetalErrorDescription(error));
   }
 }
 
@@ -8197,7 +8431,7 @@ void vtkMetalPolyDataMapper::EnsureThickLineOITPipelineState(void* mtlDevice, bo
   if (!*storage)
   {
     vtkErrorMacro(<< "OIT thick line " << (lightingDisabled ? "unlit" : "lit")
-      << " pipeline: " << [[error localizedDescription] UTF8String]);
+      << " pipeline: " << MetalErrorDescription(error));
   }
 }
 
@@ -8233,7 +8467,7 @@ void vtkMetalPolyDataMapper::EnsureRoundCapLineOITPipelineState(void* mtlDevice,
   if (!*storage)
   {
     vtkErrorMacro(<< "OIT round cap line " << (lightingDisabled ? "unlit" : "lit")
-      << " pipeline: " << [[error localizedDescription] UTF8String]);
+      << " pipeline: " << MetalErrorDescription(error));
   }
 }
 
@@ -8269,7 +8503,7 @@ void vtkMetalPolyDataMapper::EnsureMiterJoinLineOITPipelineState(void* mtlDevice
   if (!*storage)
   {
     vtkErrorMacro(<< "OIT miter join line " << (lightingDisabled ? "unlit" : "lit")
-      << " pipeline: " << [[error localizedDescription] UTF8String]);
+      << " pipeline: " << MetalErrorDescription(error));
   }
 }
 
@@ -8372,7 +8606,7 @@ void vtkMetalPolyDataMapper::EnsurePeelPipelineStates(void* mtlDevice)
         [device newRenderPipelineStateWithDescriptor:desc error:&error];
       if (!this->Internals->TriangleInitPeelPipeline)
       {
-        vtkErrorMacro(<< "Init peel pipeline: " << [[error localizedDescription] UTF8String]);
+        vtkErrorMacro(<< "Init peel pipeline: " << MetalErrorDescription(error));
       }
       [desc release];
     }
@@ -8449,7 +8683,7 @@ void vtkMetalPolyDataMapper::EnsurePeelPipelineStates(void* mtlDevice)
         [device newRenderPipelineStateWithDescriptor:desc error:&error];
       if (!this->Internals->TrianglePeelPipeline)
       {
-        vtkErrorMacro(<< "Peel pipeline: " << [[error localizedDescription] UTF8String]);
+        vtkErrorMacro(<< "Peel pipeline: " << MetalErrorDescription(error));
       }
       [desc release];
     }
@@ -8576,7 +8810,7 @@ void vtkMetalPolyDataMapper::EnsureOITPipelineStates(void* mtlDevice)
     [device newRenderPipelineStateWithDescriptor:desc error:&error];
   if (!this->Internals->TriangleOITPipeline)
   {
-    vtkErrorMacro(<< "OIT accumulate pipeline: " << [[error localizedDescription] UTF8String]);
+    vtkErrorMacro(<< "OIT accumulate pipeline: " << MetalErrorDescription(error));
   }
   [desc release];
   [vertexDesc release];
@@ -8685,7 +8919,7 @@ void vtkMetalPolyDataMapper::EnsureLineOITPipelineState(void* mtlDevice)
     [device newRenderPipelineStateWithDescriptor:desc error:&error];
   if (!this->Internals->LineOITPipeline)
   {
-    vtkErrorMacro(<< "OIT 1px line pipeline: " << [[error localizedDescription] UTF8String]);
+    vtkErrorMacro(<< "OIT 1px line pipeline: " << MetalErrorDescription(error));
   }
   [desc release];
   [vertexDesc release];
@@ -8822,7 +9056,9 @@ void vtkMetalPolyDataMapper::UpdateMaterialUniforms(void* mtlDevice, vtkActor* a
   // sample coordinates and substitutes this color where uv escapes [0,1],
   // because Metal's sampler border-color presets cannot express arbitrary
   // border colors. The flag (mu[43]) is 1.0 only for ClampToBorder textures.
-  if (vtkTexture* tex = actor->GetTexture())
+  // Resolve the texture through the same selection the upload path uses so the
+  // border color describes the texture actually bound for this actor.
+  if (vtkTexture* tex = SelectActorDiffuseTexture(actor, this->Internals->BlockTexture.Get()))
   {
     float* bc = tex->GetBorderColor();
     mu[40] = bc[0];
@@ -8899,18 +9135,19 @@ void vtkMetalPolyDataMapper::UpdateLightUniforms(void* mtlDevice, vtkRenderer* r
 
       if (viewTF)
       {
-        // Transform light position into view space
-        double pos[3];
-        light->GetPosition(pos);
+        // Transform light position into view space. Use the transformed
+        // position (world space, includes any light TransformMatrix and the
+        // camera->world matrix for camera lights) so it is consistent with the
+        // direction below; raw GetPosition() is in the wrong space for those.
+        double* lp = light->GetTransformedPosition();
         double tPos[3];
-        viewTF->TransformPoint(pos, tPos);
+        viewTF->TransformPoint(lp, tPos);
         ld.position[0] = static_cast<float>(tPos[0]);
         ld.position[1] = static_cast<float>(tPos[1]);
         ld.position[2] = static_cast<float>(tPos[2]);
 
         // Transform direction into view space
         double* lfp = light->GetTransformedFocalPoint();
-        double* lp = light->GetTransformedPosition();
         double lightDir[3];
         vtkMath::Subtract(lfp, lp, lightDir);
         vtkMath::Normalize(lightDir);
@@ -8922,8 +9159,7 @@ void vtkMetalPolyDataMapper::UpdateLightUniforms(void* mtlDevice, vtkRenderer* r
       }
       else
       {
-        double pos[3];
-        light->GetPosition(pos);
+        double* pos = light->GetTransformedPosition();
         ld.position[0] = static_cast<float>(pos[0]);
         ld.position[1] = static_cast<float>(pos[1]);
         ld.position[2] = static_cast<float>(pos[2]);
@@ -9255,8 +9491,10 @@ void vtkMetalPolyDataMapper::UpdateClipPlaneUniforms(void* mtlDevice, vtkActor* 
     }
   }
 
-  // Set numClipPlanes at offset 24 (index 24 in float array)
-  reinterpret_cast<int*>(&cp[24])[0] = numPlanes;
+  // Set numClipPlanes at offset 24 (index 24 in float array). Use memcpy to
+  // avoid a strict-aliasing violation from writing an int through a float*.
+  const int numPlanesInt = numPlanes;
+  memcpy(&cp[24], &numPlanesInt, sizeof(numPlanesInt));
 
   if (!this->Internals->ClipPlaneBuffer)
   {
@@ -9285,27 +9523,7 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
   // mapper, which routes every bound 2D texture through the same diffuse
   // tcolor path. PBR-only slots (albedoTex, normalTex, ...) are skipped since
   // they are consumed by the PBR BRDF, not the diffuse sampler.
-  vtkTexture* texture = this->Internals->BlockTexture.Get()
-    ? this->Internals->BlockTexture.Get()
-    : actor->GetTexture();
-  if (!texture && actor->GetProperty())
-  {
-    // GL consumes the named 2D property textures as diffuse samplers but
-    // ignores the PBR slot textures (sampled by the BRDF, not the diffuse
-    // path). Mirror that: take the first non-slot named texture.
-    const auto& propTextures = actor->GetProperty()->GetAllTextures();
-    for (const auto& pt : propTextures)
-    {
-      if (pt.second && pt.first != "albedoTex" && pt.first != "normalTex" &&
-        pt.first != "materialTex" && pt.first != "brdfTex" &&
-        pt.first != "emissiveTex" && pt.first != "anisotropyTex" &&
-        pt.first != "coatNormalTex" && pt.first != "colortexture")
-      {
-        texture = pt.second;
-        break;
-      }
-    }
-  }
+  vtkTexture* texture = SelectActorDiffuseTexture(actor, this->Internals->BlockTexture.Get());
   if (!texture || !texture->GetInput())
   {
     if (this->Internals->ActorTexture != nil ||
@@ -9321,8 +9539,10 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
 
   vtkMTimeType texMTime = texture->GetMTime();
 
-  if (this->Internals->ActorTexture &&
-      texMTime == this->Internals->CachedTextureMTime)
+  // Compare the MTime regardless of whether a texture was produced: an
+  // unsupported texture type is cached as "processed" (CachedTextureMTime set)
+  // so the error is logged once instead of every frame.
+  if (texMTime == this->Internals->CachedTextureMTime)
   {
     return;
   }
@@ -9407,10 +9627,11 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
   }
 
   // Convert image data to RGBA8 and upload
-  unsigned char* rgbaData = new unsigned char[width * height * 4];
+  std::vector<unsigned char> rgbaData(static_cast<size_t>(width) * height * 4);
 
   int xMin = extent[0];
   int yMin = extent[2];
+  int zMin = extent[4];
 
   for (int y = 0; y < height; ++y)
   {
@@ -9419,9 +9640,10 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
       // Match vtkOpenGLTexture/vtkOpenGLPolyDataMapper: VTK image row 0 (min y)
       // is uploaded first, so texcoord (0,0) samples the bottom row exactly as
       // OpenGL renders it. No vertical flip.
-      unsigned char* srcPtr = static_cast<unsigned char*>(image->GetScalarPointer(xMin + x, yMin + y, 0));
+      unsigned char* srcPtr =
+        static_cast<unsigned char*>(image->GetScalarPointer(xMin + x, yMin + y, zMin));
       int dstIdx = (y * width + x) * 4;
-      unsigned char* dst = rgbaData + dstIdx;
+      unsigned char* dst = rgbaData.data() + dstIdx;
 
       switch (numComponents)
       {
@@ -9456,10 +9678,8 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
   MTLRegion region = MTLRegionMake2D(0, 0, width, height);
   [this->Internals->ActorTexture replaceRegion:region
                                 mipmapLevel:0
-                                  withBytes:rgbaData
+                                  withBytes:rgbaData.data()
                                 bytesPerRow:width * 4];
-
-  delete[] rgbaData;
 
   // Create sampler state. Match vtkTexture's wrap mode (GL: GL_REPEAT,
   // GL_CLAMP_TO_EDGE, GL_MIRRORED_REPEAT, or GL_CLAMP_TO_BORDER).
