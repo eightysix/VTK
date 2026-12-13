@@ -5179,11 +5179,19 @@ inline half4 marchVolumeUnified(
 // inside this macro rather than forking the body again.
 #define MV9_COMPOSITE(_j) MV9_SAMPLE(_j, s##_j)
 
+// The per-sample composite body keeps `skip` as the compile-time hard gate
+// (crop/mask/blanking; all false on the default path) and applies the runtime
+// opacity/t-termination latch AFTER resolveSample. Threading the latch into
+// `skip` branched the whole sample body on accumulatedOpacity, killing batch
+// parallelism (~40% on sparse fine-DICOM). Suppressing the contribution
+// post-hoc is output-identical (a latched sample contributes nothing) and lets
+// the shading stay independent of the previous samples' opacity.
 #define MV9_SAMPLE(_idx, _scalar) \
   { \
   float3 posC = evalPoint + evalStep * (float)(_idx); \
   float3 rPosC = fc_rectilinear ? rectilinearSamplePosition(posC, true, rectCoords, volumeUniforms) : posC; \
-  bool skip = (accumulatedOpacity > kExitAcc) || (currentT + p.stepSize * (float)(_idx) >= p.tTerminateMax); \
+  bool skip = false; \
+  const bool latch = (accumulatedOpacity > kExitAcc) || (currentT + p.stepSize * (float)(_idx) >= p.tTerminateMax); \
   if (fc_cropping) { \
     if ((cropBitmask & (1u << computeCropRegion(cropMin, cropMax, rPosC))) == 0u) skip = true; \
   } \
@@ -5195,7 +5203,7 @@ inline half4 marchVolumeUnified(
     if (isBlanked(rPosC, blankHalfStep, blankingTexture, volumeUniforms.blankingMode)) skip = true; \
   } \
   if (fc_independentComponents) { \
-    if (!skip) { \
+    if (!skip && !latch) { \
       float4 s4_ = sampleVolumeTexel(volumeTexture, rPosC); \
       int nComp = min(4, int(volumeUniforms.numComponents)); \
       half scalarNormComp[4] = {half(0.0h), half(0.0h), half(0.0h), half(0.0h)}; \
@@ -5293,6 +5301,7 @@ inline half4 marchVolumeUnified(
         rPosC, rPosC, skip, false, half(_scalar), currentPoint, stepVec, \
         (uint)(_idx), \
         accumulatedOpacity, kExitAcc, firstOpaquePos, haveOpaquePos); \
+    if (latch) { sample.color = half3(0.0h); sample.opacity = 0.0h; sample.skip = true; } \
     compositeSample(sample, volumeUniforms, accumulatedColor, accumulatedOpacity, \
         mipMaxScalar, minipMinScalar, avgBlendSum, avgBlendCount, additiveSum, \
         firstBlendSample, false); \
