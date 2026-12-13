@@ -302,7 +302,8 @@ Status legend: **CONFIRMED** = matches source; **CONFIRMED (severity/location ad
 
 ## 10. Remediation Status
 
-**Last updated:** 2026-12-13 · **Phase 0 complete** (commit `228cd63abd`).
+**Last updated:** 2026-12-13 · **Phase 0 complete** (commit `228cd63abd`);
+**Phase 1 complete** (commit `7040696cb5`).
 
 | Item | Fix applied | State |
 | --- | --- | --- |
@@ -325,6 +326,33 @@ Status legend: **CONFIRMED** = matches source; **CONFIRMED (severity/location ad
 - P0-2/P0-3 live in the opt-in `MM_SEG` / `MM_BLOCKS` paths; their counter
   logic was verified by build + source review, not by the default suites.
 
-**Pending:** Phase 1 (P1-1 … P1-15) and Phase 2 (P2-1 … P2-7). P1-14 remains
-a verification/documentation task (intentional OpenGL parity; the SNORM
-`32768` vs `32767` nit is the only open item).
+### Phase 1 — Correctness & leaks (commit `7040696cb5`)
+
+| Item | Fix applied | State |
+| --- | --- | --- |
+| P1-1 | Key/function-constant predicates unified: `fc_fineSD` uses `<0.75`, `fc_gradFloat` gained key bit 256, and `fc_segHop` shares one RTT-scoped predicate with its key bit. | Done |
+| P1-2 | Slab ping-pong pass now binds `lightUniforms` at fragment buffer 4. | Done |
+| P1-3 | `raysAscending` compares normalized `CameraVolumePos[axis] < 0.5f`. | Done |
+| P1-4 | `VolumeTexture` reuse predicate includes required usage bits and storage mode. | Done |
+| P1-5 | `SegDummyBuffer` uses `AssignMetalObject` and is released at teardown. | Done |
+| P1-6 | `SuperReduceComputePipeline` and `TransposeComputePipeline` released in `ReleaseGraphicsResources`. | Done |
+| P1-7 | `EnsureImageSampleResources` releases the overwritten ImageSampleBlit cache entry. | Done |
+| P1-8 | Label-map TF uploads use `LabelMapTransferUpdateTime` instead of `MaskUpdateTime`. | Done |
+| P1-9 | `doCompReload` includes `sampleDistChanged`. | Done |
+| P1-10 | Slab/segment `ImageSampleColorTexture` aliases record their pixel format. | Done |
+| P1-11 | `EnsureMinMaxComputePipelines` requires all five pipelines before early return. | Done |
+| P1-12 | `SegBuildComputePipeline` tracks and invalidates on transpose-axis/RG8 change. | Done |
+| P1-13 | Format selection uses the union of component ranges (half + USHORT narrowing). | Done |
+| P1-14 | SNORM `NormalizationFactor` corrected to `32767` (OpenGL parity). | Done |
+| P1-15 | Dead mask scale/bias precompute removed; clipping warning uses `> 8`; `EffectiveInputSource` set on the image fast path. | Done |
+
+**Verification**
+
+- Build: `./macos_metal_build.sh --resume` — success.
+- Tests: volume **97/97**, core **175/175**, module **16/16**.
+- Bench (`standard` profile): post-Phase-1 run against the pre-change baseline
+  reported `PASS` (no Metal/ratio regression beyond the noise-aware 10% gate);
+  `nifti-1024-sd4` remained the largest improvement at −16.6%.
+
+**Pending:** Phase 2 (P2-1 … P2-7). P1-14 is now closed (`32767` matches the
+OpenGL CPU normalization).
