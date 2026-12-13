@@ -1210,6 +1210,21 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
       bool FConflict[kCount] = {};
       bool VNonUniform[kCount] = {};
       bool FNonUniform[kCount] = {};
+      // Geometry (non-uniform) binds can join the same ranged bind as the
+      // uniforms when every recorded bind at that index uses the same buffer
+      // and offset. This collapses the per-draw geometry binds (position,
+      // normal, color, ...) into the single setVertexBuffers:/
+      // setFragmentBuffers: call, cutting the ObjC dispatch and per-buffer
+      // resource-tracking cost that made Metal slower than GL's VAO path on
+      // draw-call-bound scenes.
+      bool VGeomBatched[kCount] = {};
+      bool FGeomBatched[kCount] = {};
+      bool VGeomConflict[kCount] = {};
+      bool FGeomConflict[kCount] = {};
+      id<MTLBuffer> VGeomBuffer[kCount] = {};
+      id<MTLBuffer> FGeomBuffer[kCount] = {};
+      NSUInteger VGeomOffset[kCount] = {};
+      NSUInteger FGeomOffset[kCount] = {};
       int VRangeStart = 0;
       int VRangeLen = 0;
       int FRangeStart = 0;
@@ -1902,17 +1917,14 @@ void vtkMetalPolyDataMapper::ReplayRenderBundle(
   auto* uniforms = this->Internals->FindRendererActorUniforms(ren, act);
   id<MTLBuffer> packed = (uniforms && uniforms->Buffer) ? uniforms->Buffer : nil;
 
-  // Batch the recorded uniform-buffer binds into one setVertexBuffers: and one
-  // setFragmentBuffers: call, so each draw rebinds a single packed uniform
-  // buffer (one resource, one render-state update per stage) instead of up to
-  // twelve individual set*Buffer calls. The batching tables were computed when
-  // the bundle was recorded (see RebuildRenderBundle): a shader index can only
-  // be batched when every recorded bind at that index maps to the same uniform
-  // slot AND the index is never used for a non-uniform (geometry) buffer
-  // (pipelines disagree on fragment buffer(4) and vertex buffer(12), for
-  // example). Conflicting/geometry indices stay as in-order individual binds.
-  // The batched bind spans only the live uniform indices (a tight range) rather
-  // than the full 0..12, trimming per-draw render-state update cost.
+  // Batch the recorded buffer binds into one setVertexBuffers: and one
+  // setFragmentBuffers: call, so each draw rebinds everything with a single
+  // render-state update per stage instead of up to twelve individual
+  // set*Buffer dispatches. The batching tables were computed when the bundle
+  // was recorded (see RebuildRenderBundle). Uniform binds are substituted for
+  // the current (renderer, actor)'s packed buffer; geometry binds are included
+  // when every recorded bind at that index used the same buffer and offset.
+  // Conflicting indices stay as in-order individual binds.
   const auto& batch = this->Internals->Bundle.Batch;
   if (packed && batch.AnyBatched)
   {
@@ -1923,9 +1935,24 @@ void vtkMetalPolyDataMapper::ReplayRenderBundle(
       for (int i = 0; i < batch.VRangeLen; ++i)
       {
         const int idx = batch.VRangeStart + i;
-        const bool vBatch = batch.VBatched[idx] && !batch.VConflict[idx] && !batch.VNonUniform[idx];
-        vBufs[i] = vBatch ? packed : nil;
-        vOffs[i] = vBatch ? this->Internals->UniformSlotOffsets[batch.VSlotAt[idx]] : 0;
+        const bool vUniform =
+          batch.VBatched[idx] && !batch.VConflict[idx] && !batch.VNonUniform[idx];
+        const bool vGeom = batch.VGeomBatched[idx] && !batch.VGeomConflict[idx];
+        if (vUniform)
+        {
+          vBufs[i] = packed;
+          vOffs[i] = this->Internals->UniformSlotOffsets[batch.VSlotAt[idx]];
+        }
+        else if (vGeom)
+        {
+          vBufs[i] = batch.VGeomBuffer[idx];
+          vOffs[i] = batch.VGeomOffset[idx];
+        }
+        else
+        {
+          vBufs[i] = nil;
+          vOffs[i] = 0;
+        }
       }
       [encoder setVertexBuffers:vBufs offsets:vOffs
         withRange:NSMakeRange((NSUInteger)batch.VRangeStart, (NSUInteger)batch.VRangeLen)];
@@ -1937,9 +1964,24 @@ void vtkMetalPolyDataMapper::ReplayRenderBundle(
       for (int i = 0; i < batch.FRangeLen; ++i)
       {
         const int idx = batch.FRangeStart + i;
-        const bool fBatch = batch.FBatched[idx] && !batch.FConflict[idx] && !batch.FNonUniform[idx];
-        fBufs[i] = fBatch ? packed : nil;
-        fOffs[i] = fBatch ? this->Internals->UniformSlotOffsets[batch.FSlotAt[idx]] : 0;
+        const bool fUniform =
+          batch.FBatched[idx] && !batch.FConflict[idx] && !batch.FNonUniform[idx];
+        const bool fGeom = batch.FGeomBatched[idx] && !batch.FGeomConflict[idx];
+        if (fUniform)
+        {
+          fBufs[i] = packed;
+          fOffs[i] = this->Internals->UniformSlotOffsets[batch.FSlotAt[idx]];
+        }
+        else if (fGeom)
+        {
+          fBufs[i] = batch.FGeomBuffer[idx];
+          fOffs[i] = batch.FGeomOffset[idx];
+        }
+        else
+        {
+          fBufs[i] = nil;
+          fOffs[i] = 0;
+        }
       }
       [encoder setFragmentBuffers:fBufs offsets:fOffs
         withRange:NSMakeRange((NSUInteger)batch.FRangeStart, (NSUInteger)batch.FRangeLen)];
@@ -1956,13 +1998,19 @@ void vtkMetalPolyDataMapper::ReplayRenderBundle(
       case Cmd::SetVertexBuffer:
       {
         const auto& p = std::get<Cmd::SetBufferParams>(cmd.params);
-        // Skip uniform binds already covered by the batched setVertexBuffers
-        // call (the batch bound the packed buffer at the slot's offset for the
-        // whole draw, so the per-command bind would be redundant).
+        // Skip binds already covered by the batched setVertexBuffers call (the
+        // batch bound the packed uniform buffer and any uniform geometry
+        // buffers for the whole draw, so the per-command bind is redundant).
         constexpr int kShaderBufferCount = 13; // shader buffer indices 0..12
         if (packed && p.uniformSlot >= 0 && p.index < kShaderBufferCount &&
           batch.VBatched[p.index] && !batch.VConflict[p.index] && !batch.VNonUniform[p.index] &&
           batch.VSlotAt[p.index] == p.uniformSlot)
+        {
+          break;
+        }
+        if (packed && p.uniformSlot < 0 && p.index < kShaderBufferCount &&
+          batch.VGeomBatched[p.index] && !batch.VGeomConflict[p.index] &&
+          batch.VGeomBuffer[p.index] == p.buffer && batch.VGeomOffset[p.index] == p.offset)
         {
           break;
         }
@@ -1995,6 +2043,12 @@ void vtkMetalPolyDataMapper::ReplayRenderBundle(
         if (packed && p.uniformSlot >= 0 && p.index < kShaderBufferCount &&
           batch.FBatched[p.index] && !batch.FConflict[p.index] && !batch.FNonUniform[p.index] &&
           batch.FSlotAt[p.index] == p.uniformSlot)
+        {
+          break;
+        }
+        if (packed && p.uniformSlot < 0 && p.index < kShaderBufferCount &&
+          batch.FGeomBatched[p.index] && !batch.FGeomConflict[p.index] &&
+          batch.FGeomBuffer[p.index] == p.buffer && batch.FGeomOffset[p.index] == p.offset)
         {
           break;
         }
@@ -3516,11 +3570,14 @@ void vtkMetalPolyDataMapper::RebuildRenderBundle(
     this->Internals->BundleShaderPropertyMTime = sp ? sp->GetMTime() : 0;
   }
 
-  // Precompute the uniform-bind batching table for replay (the scan was
-  // previously repeated on every ReplayRenderBundle call). A shader index can
-  // only be batched when every recorded bind at that index maps to the same
-  // uniform slot AND the index is never used for a non-uniform (geometry)
-  // buffer. VRangeStart/FRangeStart are kCount when nothing batches there.
+  // Precompute the buffer-bind batching table for replay (the scan was
+  // previously repeated on every ReplayRenderBundle call). Uniform binds batch
+  // when every recorded bind at that index maps to the same uniform slot.
+  // Geometry (non-uniform) binds also batch when every recorded bind at that
+  // index uses the same buffer and offset; this lets one ranged
+  // setVertexBuffers:/setFragmentBuffers: call cover the whole draw instead of
+  // a uniform range plus one ObjC dispatch per geometry buffer. An index that
+  // mixes uniforms with geometry, or whose binds differ, stays individual.
   auto& batch = this->Internals->Bundle.Batch;
   batch = vtkMetalPolyDataMapperInternals::RenderBundle::BatchTable{};
   {
@@ -3539,15 +3596,37 @@ void vtkMetalPolyDataMapper::RebuildRenderBundle(
           if (p.uniformSlot < 0)
           {
             batch.VNonUniform[p.index] = true;
+            if (!batch.VGeomBatched[p.index])
+            {
+              batch.VGeomBatched[p.index] = true;
+              batch.VGeomBuffer[p.index] = p.buffer;
+              batch.VGeomOffset[p.index] = p.offset;
+            }
+            else if (batch.VGeomBuffer[p.index] != p.buffer ||
+              batch.VGeomOffset[p.index] != p.offset)
+            {
+              batch.VGeomConflict[p.index] = true;
+            }
+            if (batch.VBatched[p.index])
+            {
+              batch.VGeomConflict[p.index] = true;
+            }
           }
-          else if (!batch.VBatched[p.index])
+          else
           {
-            batch.VSlotAt[p.index] = p.uniformSlot;
-            batch.VBatched[p.index] = true;
-          }
-          else if (batch.VSlotAt[p.index] != p.uniformSlot)
-          {
-            batch.VConflict[p.index] = true;
+            if (batch.VGeomBatched[p.index])
+            {
+              batch.VGeomConflict[p.index] = true;
+            }
+            if (!batch.VBatched[p.index])
+            {
+              batch.VSlotAt[p.index] = p.uniformSlot;
+              batch.VBatched[p.index] = true;
+            }
+            else if (batch.VSlotAt[p.index] != p.uniformSlot)
+            {
+              batch.VConflict[p.index] = true;
+            }
           }
           break;
         }
@@ -3561,15 +3640,37 @@ void vtkMetalPolyDataMapper::RebuildRenderBundle(
           if (p.uniformSlot < 0)
           {
             batch.FNonUniform[p.index] = true;
+            if (!batch.FGeomBatched[p.index])
+            {
+              batch.FGeomBatched[p.index] = true;
+              batch.FGeomBuffer[p.index] = p.buffer;
+              batch.FGeomOffset[p.index] = p.offset;
+            }
+            else if (batch.FGeomBuffer[p.index] != p.buffer ||
+              batch.FGeomOffset[p.index] != p.offset)
+            {
+              batch.FGeomConflict[p.index] = true;
+            }
+            if (batch.FBatched[p.index])
+            {
+              batch.FGeomConflict[p.index] = true;
+            }
           }
-          else if (!batch.FBatched[p.index])
+          else
           {
-            batch.FSlotAt[p.index] = p.uniformSlot;
-            batch.FBatched[p.index] = true;
-          }
-          else if (batch.FSlotAt[p.index] != p.uniformSlot)
-          {
-            batch.FConflict[p.index] = true;
+            if (batch.FGeomBatched[p.index])
+            {
+              batch.FGeomConflict[p.index] = true;
+            }
+            if (!batch.FBatched[p.index])
+            {
+              batch.FSlotAt[p.index] = p.uniformSlot;
+              batch.FBatched[p.index] = true;
+            }
+            else if (batch.FSlotAt[p.index] != p.uniformSlot)
+            {
+              batch.FConflict[p.index] = true;
+            }
           }
           break;
         }
@@ -3581,13 +3682,19 @@ void vtkMetalPolyDataMapper::RebuildRenderBundle(
     int fMin = kShaderBufferCount, fMax = -1;
     for (int i = 0; i < kShaderBufferCount; ++i)
     {
-      if (batch.VBatched[i] && !batch.VConflict[i] && !batch.VNonUniform[i])
+      const bool vUniform =
+        batch.VBatched[i] && !batch.VConflict[i] && !batch.VNonUniform[i];
+      const bool vGeom = batch.VGeomBatched[i] && !batch.VGeomConflict[i];
+      if (vUniform || vGeom)
       {
         batch.AnyBatched = true;
         vMin = std::min(vMin, i);
         vMax = std::max(vMax, i);
       }
-      if (batch.FBatched[i] && !batch.FConflict[i] && !batch.FNonUniform[i])
+      const bool fUniform =
+        batch.FBatched[i] && !batch.FConflict[i] && !batch.FNonUniform[i];
+      const bool fGeom = batch.FGeomBatched[i] && !batch.FGeomConflict[i];
+      if (fUniform || fGeom)
       {
         batch.AnyBatched = true;
         fMin = std::min(fMin, i);
