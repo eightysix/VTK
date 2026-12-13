@@ -1411,15 +1411,17 @@ static int ComputeMacrocellDownsample(double sampleDistance, bool useGPUMinMax)
 static int VolumeMinMaxBlockSize(double sampleDistance)
 {
   // §37.18/§37.23 (VTK_METAL_TEST_MM_BLOCKSIZE): block-summary edge in fine
-  // cells. Re-measured on the IMRToraceAddome DICOM (Y-transpose, SD0.5,
-  // Metal): a uniform BS=8 beat the previous fine-tier BS=16 on every view
-  // and resolution tried — 400x400 -17%, 1024x1024 -19%, 2048x2048 -18%,
-  // 1024x1024 az45 -11% — with byte-identical output (0 thresholded error vs
-  // GL). The earlier "BS16 wins the fine tier" result was recorded at 400x400
-  // on a different study/GPU and does not reproduce here; BS=32 regressed
-  // (+26% at 1024). Both tiers are therefore 8. Explicit env overrides
-  // ({4,8,16,32}) remain for A/B; powers of two only so the shader's exact
-  // fp-reciprocal index math stays exact.
+  // cells. Re-measured on the IMRToraceAddome DICOM (SD0.5, Metal): a uniform
+  // BS=8 beat the previous fine-tier BS=16 on every view and resolution tried
+  // — 400x400 -17%, 1024x1024 -19%, 2048x2048 -18%, 1024x1024 az45 -11% —
+  // with byte-identical output (0 thresholded error vs GL). Re-run with the
+  // §37.24 protocol (JITTER=0, MARCH_CAP=32, 2048², ABBA) also gives BS8
+  // -21% axz / -18% obl, so the §37.23/§37.24 "BS16 wins" verdict (measured
+  // on old 1896bf38bd) no longer holds after the later cull/ladder + MV9
+  // work (perf_investigation_part2.md §22 observed the same erosion).
+  // BS=32 regressed (+26% at 1024). Both tiers are therefore 8. Explicit env
+  // overrides ({4,8,16,32}) remain for A/B; powers of two only so the
+  // shader's exact fp-reciprocal index math stays exact.
   if (const char* e = getenv("VTK_METAL_TEST_MM_BLOCKSIZE"))
   {
     const int v = std::atoi(e);

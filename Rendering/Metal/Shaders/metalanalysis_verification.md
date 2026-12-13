@@ -655,11 +655,32 @@ tried: 400x400 `11.8 -> 9.9` (-17%), 1024x1024 `31.7 -> 25.8` (-19%),
 1024x1024 az45 `22.3 -> 19.7` (-11%), 2048x2048 `86.7 -> 71.1` (-18%);
 BS=32 regressed (+26% at 1024). BS8 and BS16 produced byte-identical output
 (0 thresholded error vs GL). `VolumeMinMaxBlockSize` therefore now returns 8
-for both tiers (previously 16 fine / 8 coarse); the earlier "BS16 wins the
-fine tier" note was a 400x400 result on a different study/GPU and did not
-reproduce here. `run_macos_metal_bench.sh --compare` standard profile after
-the change: DICOM SD0.5 -21% to -24% Metal, VRC SD0.5 -26%, NIFTI flat,
-all 12 cases PASS; volume suite 97/97.
+for both tiers (previously 16 fine / 8 coarse).
+
+This contradicts the landed §37.23/§37.24 fine-tier verdict in
+`HARNESS_VS_APP_GAP.md` ("BS16 optimal"), so the §37.24 protocol was re-run on
+current HEAD to check. Same recipe (SD0.5, `JITTER=0`, `MARCH_CAP=32`,
+2048², `IMAGE_SAMPLE_DISTANCE=1.0`, MV9, `MINMAX=1 ACCEL=1`, `axz` =
+`CAM_AXIS=z`, `obl` = default, ABBA `16/8/8/16`):
+
+| view | BS16 | BS8 | BS8 Δ |
+| --- | --- | --- | --- |
+| `axz` | 251.88 / 251.18 | 198.17 / 198.15 | -21% |
+| `obl` | 87.60 / 87.99 | 70.44 / 73.32 | -18% |
+
+The repeats within each arm agree to <0.3%, so the ordering is not noise: on
+current code BS8 wins, the opposite of §37.23/§37.24. That verdict was taken
+on `1896bf38bd` (§37.14 recipe); `perf_investigation_part2.md` §22 (Sep 5)
+already records that the fine-tier BS16 edge was "before cull+ladder … now …
+BS wins", i.e. the later cull/ladder and MV9 work eroded it. Absolute ms also
+sit ~2x above the §37.23 table, consistent with that report's own
+session-conditioned-absolute caveat. `perf_investigation_part2.md` §22/§23
+does not A/B BS8-vs-BS16 directly; it only shows blocks-on vs off (tie for
+sparse Airways, large win for dense SkinOnBlue), which this change preserves.
+
+`run_macos_metal_bench.sh --compare` standard profile after the change:
+DICOM SD0.5 -21% to -24% Metal, VRC SD0.5 -26%, NIFTI flat, all 12 cases
+PASS; volume suite 97/97.
 
 ## Variant Consumer Follow-up (2026-12-12)
 
