@@ -1411,25 +1411,24 @@ static int ComputeMacrocellDownsample(double sampleDistance, bool useGPUMinMax)
 static int VolumeMinMaxBlockSize(double sampleDistance)
 {
   // §37.18/§37.23 (VTK_METAL_TEST_MM_BLOCKSIZE): block-summary edge in fine
-  // cells. Re-measured on the IMRToraceAddome DICOM (SD0.5, Metal): a uniform
-  // BS=8 beat the previous fine-tier BS=16 on every view and resolution tried
-  // — 400x400 -17%, 1024x1024 -19%, 2048x2048 -18%, 1024x1024 az45 -11% —
-  // with byte-identical output (0 thresholded error vs GL). Re-run with the
-  // §37.24 protocol (JITTER=0, MARCH_CAP=32, 2048², ABBA) also gives BS8
-  // -21% axz / -18% obl, so the §37.23/§37.24 "BS16 wins" verdict (measured
-  // on old 1896bf38bd) no longer holds after the later march restructuring
-  // (W1PRE/dense/rolled loops) + MV9 work (perf_investigation_part2.md §22
-  // observed the same erosion).
-  // BS=32 regressed (+26% at 1024). Both tiers are therefore 8. Explicit env
-  // overrides ({4,8,16,32}) remain for A/B; powers of two only so the
-  // shader's exact fp-reciprocal index math stays exact.
+  // cells. The §37.x BS8 verdict was measured on the regressed walk (c9ebb5,
+  // mixed blocks paying the in-block per-cell walk). After that was fixed
+  // (suspend the walk for all non-empty blocks) and the per-sample latch was
+  // decoupled from the shading (ca76a5 cost ~40% by branching the sample body
+  // on accumulatedOpacity), the balance flipped back: on the IMRToraceAddome
+  // DICOM (SD0.5, Metal) BS=16 now beats BS=8 at 2048² obl -16% / axz -16% and
+  // 1024² obl -3% / axz -13%, with byte-identical output. Coarse SD4 is
+  // insensitive to the block edge (all views within noise), so one uniform 16
+  // serves both tiers. Explicit env overrides ({4,8,16,32}) remain for A/B;
+  // powers of two only so the shader's exact fp-reciprocal index math stays
+  // exact.
   if (const char* e = getenv("VTK_METAL_TEST_MM_BLOCKSIZE"))
   {
     const int v = std::atoi(e);
     if (v == 4 || v == 8 || v == 16 || v == 32) return v;
   }
   (void)sampleDistance;
-  return 8;
+  return 16;
 }
 
 // Unified gate for the two-level occupancy summary. The former fine-SD-only
