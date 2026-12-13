@@ -5180,18 +5180,23 @@ inline half4 marchVolumeUnified(
 #define MV9_COMPOSITE(_j) MV9_SAMPLE(_j, s##_j)
 
 // The per-sample composite body keeps `skip` as the compile-time hard gate
-// (crop/mask/blanking; all false on the default path) and applies the runtime
-// opacity/t-termination latch AFTER resolveSample. Threading the latch into
-// `skip` branched the whole sample body on accumulatedOpacity, killing batch
-// parallelism (~40% on sparse fine-DICOM). Suppressing the contribution
-// post-hoc is output-identical (a latched sample contributes nothing) and lets
-// the shading stay independent of the previous samples' opacity.
+// (crop/mask/blanking; all false on the default path). The only per-sample
+// latch that still matters is depth-texture termination (fc_useDepthTexture:
+// tTerminateMax comes from the opaque-geometry depth), applied AFTER
+// resolveSample. Two things are deliberately NOT here:
+// - The old opacity latch (accumulatedOpacity > kExitAcc): once past the
+//   front-to-back threshold, w = 1 - accumulatedOpacity < 1/255, so the
+//   remaining composites are already sub-LSB; the latch was pure cost.
+// - Threading the latch into `skip`: that branched the whole sample body on
+//   accumulatedOpacity and killed batch parallelism (~40% on sparse
+//   fine-DICOM). Gating on the compile-time fc_useDepthTexture lets the
+//   default (non-RTT) pipeline dead-strip the latch entirely.
 #define MV9_SAMPLE(_idx, _scalar) \
   { \
   float3 posC = evalPoint + evalStep * (float)(_idx); \
   float3 rPosC = fc_rectilinear ? rectilinearSamplePosition(posC, true, rectCoords, volumeUniforms) : posC; \
   bool skip = false; \
-  const bool latch = (accumulatedOpacity > kExitAcc) || (currentT + p.stepSize * (float)(_idx) >= p.tTerminateMax); \
+  const bool latch = fc_useDepthTexture && (currentT + p.stepSize * (float)(_idx) >= p.tTerminateMax); \
   if (fc_cropping) { \
     if ((cropBitmask & (1u << computeCropRegion(cropMin, cropMax, rPosC))) == 0u) skip = true; \
   } \
