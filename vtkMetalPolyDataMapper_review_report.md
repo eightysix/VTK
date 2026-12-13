@@ -192,13 +192,15 @@ The second-pass critique correctly caught the `VTK_POINTS` false positive and th
 
 ## 6. P3 — Maintainability & Hygiene
 
-- **Duplicate `#include <unordered_map>`** (`:49`, `:54`).
-- **Dead code:** `useRoundCapLines` hardcoded `false` (`:2743`), leaving `EnsureRoundCapLinePipelineState` (`:8091`) and `EnsureRoundCapLineOITPipelineState` (`:8205`) unreachable; `CommitAndWaitForCompletion` (`:111`) is defined but never called.
-- **MTime types:** `CachedInputMTime`/`CachedTextureMTime`/`BundleGeometryMTime` are `vtkIdType` (`:873`, `:1016`, `:1269`); use `vtkMTimeType` to avoid signed/unsigned mismatch.
-- **Raw allocation:** `UpdateActorTexture` uses `new unsigned char[width*height*4]` / `delete[]` (`:9410`, `:9462`); prefer `std::vector<unsigned char>` (also guards against an exception between new/delete, and allows overflow-checked sizing).
-- **Magic offsets / raw arrays / aliasing:** hardcoded uniform offsets (`buf + 128/176/256/260`), raw arrays (`float mu[44]`, `float cp[28]`, `float co[5]`), and `reinterpret_cast<int*>(&cp[24])[0]` (`:9259`, a strict-aliasing violation). Share C-compatible structs and `static_assert` sizes/offsets.
-- **Heavy duplication:** the point-recording block is repeated three times (fixing the clip-plane gap in one place will not fix the others); the 2-attribute vertex descriptor, blend config, and OIT config are repeated across 6–8 pipeline builders; GPU polygon-edge extraction is duplicated between the legacy edge overlay and `VTK_WIREFRAME`.
-- **Defensive null checks:** `act->GetProperty()` in `RebuildRenderBundle`, `renWin` (already validated in `RenderPiece`), and `GetInputAlgorithm()` before `Update()` (mirrors GL, which also assumes non-null). Low priority.
+- **Duplicate `#include <unordered_map>`** — already a single include.
+- **Dead code:** `CommitAndWaitForCompletion` removed (was defined, never called). The round-cap draw branch remains intentionally disabled (`useRoundCapLines = false` with a "re-enable after topology verification" TODO); its `EnsureRoundCapLine*` builders are left in place to support that future re-enable.
+- **MTime types:** already `vtkMTimeType` for `CachedInputMTime`/`CachedTextureMTime`/`BundleGeometryMTime`.
+- **Raw allocation:** `UpdateActorTexture` already uses `std::vector<unsigned char>`.
+- **Magic offsets / raw arrays / aliasing:** the `cp[24]` write already uses `memcpy` (no aliasing violation). Remaining hardcoded uniform offsets (`buf + 128/176/256/260`) and raw arrays (`float mu[44]`, `float cp[28]`, `float co[5]`) are structurally correct but brittle; converting them to shared C-compatible structs with `static_assert`ed sizes/offsets is a deferred layout refactor (no functional bug today).
+- **Heavy duplication:** the point-recording block is repeated three times; the 2-attribute vertex descriptor, blend config, and OIT config are repeated across pipeline builders; GPU polygon-edge extraction is duplicated between the legacy edge overlay and `VTK_WIREFRAME`. Deferred maintainability refactor.
+- **Defensive null checks:** `act->GetProperty()` in `RebuildRenderBundle`, `renWin` (already validated in `RenderPiece`), and `GetInputAlgorithm()` before `Update()` mirror GL and assume non-null. Low priority.
+
+**Status:** the safe hygiene items are done; the remaining offset-struct and duplication refactors are deferred as no functional impact.
 
 ---
 

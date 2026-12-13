@@ -128,13 +128,6 @@ inline void GetTuple3(vtkDataArray* array, vtkIdType tuple, double out[3])
     }
 }
 
-bool CommitAndWaitForCompletion(id<MTLCommandBuffer> cmdBuf)
-{
-    [cmdBuf commit];
-    [cmdBuf waitUntilCompleted];
-    return cmdBuf.status == MTLCommandBufferStatusCompleted;
-}
-
 // NSError's localizedDescription is nil when no error was set (e.g. a failed
 // newFunctionWithName: that did not populate NSError). Streaming the resulting
 // nullptr into vtkErrorMacro -> strlen(nullptr) crashes on libc++, so always
