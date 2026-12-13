@@ -179,11 +179,13 @@ The second-pass critique correctly caught the `VTK_POINTS` false positive and th
 - **`TrianglePrimitiveCount = triangleVertexCellIds.size()/3`** (`:7052`) is wrong for the indexed path (one entry per unique vertex), but it is only consumed on the GPU-tessellation path (`:5645-5651`), where `triangleVertexCellIds` is empty and `:5288` set the correct value.
 - **`ZeroCellPrimitiveIdBuffer`** is sized `vertexCount/3` (`:3409-3422`), but indexed triangle meshes always populate `cellPrimitiveIds` (`:5889`) → `CellPrimitiveIdBuffer` exists and the zero fallback (`:2192-2195`) is not bound. The concern is real only as a defaensive guard.
 - **Fix:** size from `max(TrianglePrimitiveCount, TriangleIndexCount/3)` and compute `TrianglePrimitiveCount` correctly per path anyway.
+- **Resolution:** accepted as latent. On the indexed path `cellPrimitiveIds` is always populated, so `CellPrimitiveIdBuffer` exists and `ZeroCellPrimitiveIdBuffer` is never bound; the wrong indexed `TrianglePrimitiveCount` is only consumed under `gpuTessUsed`, where the GPU tessellation block already set the correct value. No behavioural change made (a speculative resize/reroute is riskier than the dormant mismatch).
 
 ### P2-7. `NEAR_PLANE`/`FOCAL_POINT` shift-scale math — DEBATABLE (GL parity)
 - **Where:** `:3641-3648` multiplies `(iscale,iscale,iscale,1)` by the inverse actor matrix, mixing translation into the scale.
 - **Assessment:** this is copied verbatim from the GL reference (`vtkOpenGLVertexBufferObject.cxx:512-518`); it is parity, not a Metal-specific regression. Verify intent, but do not "fix" in isolation.
 - **Related:** verify `UpdateClipPlaneUniforms` (`:9213-9268`) accounts for active `VBOShift`/`VBOScale` when the shader tests clip planes in raw VBO coordinates (`isClipped(in.modelPos, ...)`).
+- **Resolution:** the clip-plane half is fixed. Shaders clip against `out.modelPos = in.position`, which is the baked `p_vbo = (p_data - VBOShift) * VBOScale`, while `GetClippingPlaneInDataCoords` returns a data-space plane; `UpdateClipPlaneUniforms` now substitutes `p_data = p_vbo / VBOScale + VBOShift` to express the plane in VBO space (`n' = n / VBOScale`, `d' = d + n·VBOShift`). This is an exact, sign-preserving rewrite (VBOScale > 0) and is identity when AUTO shift/scale is inactive. The `NEAR_PLANE`/`FOCAL_POINT` math is copied verbatim from the GL reference and is left as-is (parity, not a Metal regression).
 
 ---
 
@@ -329,7 +331,7 @@ The second-pass critique correctly caught the `VTK_POINTS` false positive and th
 | --- | --- | --- |
 | Phase 0 | P0-1 … P0-5 | Applied & verified (module 16/16, core 175/175, volume 97/97) |
 | Phase 1 | P1-1 … P1-11 | Applied except P1-6 (verified same suites) |
-| Phase 2 | P2-1 … P2-7 | Partial: P2-1 (actor-motion + uniform-only property decoupling), P2-2 (library key + per-(renderer,actor) eviction), P2-3 (lines-only), P2-4, P2-5 applied; rest pending |
+| Phase 2 | P2-1 … P2-7 | Applied: P2-1, P2-3, P2-4, P2-5, P2-7 (clip-plane/VBO; `NEAR_PLANE` kept as GL parity). P2-2 partial (per-(renderer,actor) eviction done; pipeline eviction pending). P2-6 accepted latent (fallback never bound; see below). |
 | Phase 3 | P3 hygiene | Partial: duplicate include, MTime types, `new[]`→`vector`, strict-aliasing cast applied; rest pending |
 
 **Phase 0 changes applied:**

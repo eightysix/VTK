@@ -9885,6 +9885,24 @@ void vtkMetalPolyDataMapper::UpdateClipPlaneUniforms(void* mtlDevice, vtkActor* 
       double planeEquation[4];
       this->GetClippingPlaneInDataCoords(modelToWorldMatrix, i, planeEquation);
 
+      // The geometry buffers bake positions as
+      //   p_vbo = (p_data - VBOShift) * VBOScale
+      // and the shaders clip against those raw VBO coordinates
+      // (out.modelPos = in.position). Express the data-space plane
+      //   n·p_data + d = 0
+      // in VBO space by substituting p_data = p_vbo / VBOScale + VBOShift:
+      //   (n/VBOScale)·p_vbo + (d + n·VBOShift) = 0.
+      // This is an exact substitution (VBOScale > 0), so the sign test the
+      // shader performs is unchanged; without it clipping is wrong whenever
+      // AUTO shift/scale is active (large/offset coordinates).
+      double vboD = planeEquation[3];
+      for (int k = 0; k < 3; ++k)
+      {
+        vboD += planeEquation[k] * this->Internals->VBOShift[k];
+        planeEquation[k] /= this->Internals->VBOScale[k];
+      }
+      planeEquation[3] = vboD;
+
       // Pack plane equation (ax+by+cz+d) into the flat float array.
       // Each plane occupies 4 floats; planes are stored at cp[0..23].
       int base = i * 4;
