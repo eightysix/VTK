@@ -329,7 +329,7 @@ The second-pass critique correctly caught the `VTK_POINTS` false positive and th
 | --- | --- | --- |
 | Phase 0 | P0-1 … P0-5 | Applied & verified (module 16/16, core 175/175, volume 97/97) |
 | Phase 1 | P1-1 … P1-11 | Applied except P1-6 (verified same suites) |
-| Phase 2 | P2-1 … P2-7 | Partial: P2-2 (library key), P2-4, P2-5 applied; rest pending |
+| Phase 2 | P2-1 … P2-7 | Partial: P2-1 (actor-motion decoupling), P2-2 (library key), P2-4, P2-5 applied; rest pending |
 | Phase 3 | P3 hygiene | Partial: duplicate include, MTime types, `new[]`→`vector`, strict-aliasing cast applied; rest pending |
 
 **Phase 0 changes applied:**
@@ -353,6 +353,8 @@ The second-pass critique correctly caught the `VTK_POINTS` false positive and th
 - **P1-6 deferred:** merging explicit `Lines` with GPU wireframe tessellation requires combining two line buffers; left for a focused follow-up to avoid destabilizing the line path.
 
 **Phase 2/3 changes applied:** full-width shader-library pipeline key (P2-2 key truncation), hoisted `normals.reserve` (P2-4), nil-guarded `uniformSlotOf` inserts (P2-5), removed duplicate `<unordered_map>` include, `vtkMTimeType` MTime fields, `std::vector` texture staging (P3), and replaced the strict-aliasing `reinterpret_cast<int*>` clip-plane write with `memcpy` (P3).
+
+**P2-1 (partial):** the geometry rebuild gate no longer keys on the actor's MTime. `BuildGeometryBuffers` reads only the actor's `vtkProperty` (representation, edge visibility, color/opacity), whose MTime is already folded into `scalarMTime`; actor transform/visibility/texture/pickability changes do not affect the buffers. This stops translate/rotate of an animated actor from wiping every vertex/index buffer, invalidating the render bundle, and clearing the per-(renderer,actor) `ModelMat`/`NormalMat` caches. The remaining P2-1 work is to split geometry-affecting property state from uniform-only property changes (e.g. color/opacity/lighting changes still rebuild the color buffers).
 
 **Phase 4 — follow-up performance (post-remediation profiling):**
 - **Bounds cache (`GetBounds()` override):** `vtkPolyDataMapper::GetBounds()` runs `UpdateInformation()` + `UpdatePiece()` on every call, and `vtkRenderer::AllocateTime` calls it per actor per frame for culling. The Metal mapper now caches bounds keyed on the input data-object pointer, input `GetMTime()`, upstream pipeline MTime, and `Piece`/`NumberOfPieces`/`GhostLevel`, falling back to `Superclass::GetBounds()` on any change or when `Static`/no input algorithm. For a source-like producer (no input ports) the key uses the producer MTime directly instead of the executive's recursive `ComputePipelineMTime` walk. Profile on `CpxActorHi`: `GetBounds` ~1229 → ~261 samples (before the source shortcut), scene ~8.8 → ~7.3 ms.

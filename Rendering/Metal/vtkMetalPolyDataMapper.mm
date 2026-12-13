@@ -1095,12 +1095,12 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
   float CachedLineWidth = -1.0f;     // P3-3A: track line width changes
   int CachedSampleCount = 0;        // 8A: track MSAA sample count changes
   vtkMTimeType CachedScalarMTime = 0;
-  // The MTime of the actor that produced the current geometry buffers. A single
-  // mapper may be shared by multiple actors (each with its own property colors
-  // baked into the geometry), so the rebuild gate must include the actor's own
-  // MTime — the mapper's MTime alone cannot distinguish them once the input
-  // pipeline has stamped it during the first render.
-  vtkMTimeType CachedActorMTime = 0;
+  // The geometry rebuild gate is keyed on scalarMTime, which folds in the
+  // current actor's vtkProperty MTime. That covers a mapper shared by several
+  // actors with different property colors baked into the geometry (their
+  // property objects differ, so their MTime differs). Actor transform/
+  // visibility/texture changes must NOT rebuild: they do not affect the buffers
+  // (see the rebuild gate in RenderPiece).
 
   // VBO coordinate shift/scale (mirrors vtkOpenGLVertexBufferObject::UpdateShiftScale).
   // Vertex positions are baked into the float32 buffers as
@@ -1724,7 +1724,6 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
     BundleEffectiveShaderLibrary = nil;
     BundleShaderPropertyMTime = 0;
     CachedScalarMTime = 0;
-    CachedActorMTime = 0;
   }
 
   ~vtkMetalPolyDataMapperInternals()
@@ -3940,7 +3939,6 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
     }
 
     vtkMTimeType batchOverrideMTime = this->Internals->BatchOverrideMTime;
-    vtkMTimeType actorMTime = act ? act->GetMTime() : 0;
 
     // VBO coordinate shift/scale (mirrors vtkOpenGLVertexBufferObject::
     // UpdateShiftScale). The computed values are baked into the geometry
@@ -4112,13 +4110,20 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
       this->Internals->VBOCacheValid = false;
     }
 
+    // P2-1: do not key the geometry rebuild on the actor MTime. Transform,
+    // visibility, texture, pickability, etc. do not change the geometry buffers
+    // (positions stay in model space and the model/normal matrices are updated
+    // through their own uniform caches); everything geometry-affecting that the
+    // builder reads from the actor comes from its vtkProperty, whose MTime is
+    // already folded into scalarMTime above. Keying on the actor MTime wiped
+    // every buffer, invalidated the bundle, and cleared the uniform caches on
+    // every translate/rotate of an animated actor.
     if (currentMTime != this->Internals->CachedInputMTime ||
         representation != this->Internals->CachedRepresentation ||
         edgeVisibility != this->Internals->CachedEdgeVisibility ||
         extraMTime != this->Internals->CachedExtraAttributesMTime ||
         scalarMTime != this->Internals->CachedScalarMTime ||
         batchOverrideMTime != this->Internals->CachedBatchOverrideMTime ||
-        actorMTime != this->Internals->CachedActorMTime ||
         vboShiftScaleChanged)
     {
       this->Internals->ReleaseBuffers();
@@ -4128,7 +4133,6 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
       this->Internals->CachedExtraAttributesMTime = extraMTime;
       this->Internals->CachedScalarMTime = scalarMTime;
       this->Internals->CachedBatchOverrideMTime = batchOverrideMTime;
-      this->Internals->CachedActorMTime = actorMTime;
       this->BuildGeometryBuffers((void*)device, input, act);
     }
 
