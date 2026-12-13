@@ -892,6 +892,22 @@ inline bool HalfRangeIsSafe(double r0, double r1)
     r0 >= -halfMax && r1 <= halfMax;
 }
 
+// Union of the component ranges (component 0 supplied separately as
+// scalarRange). Format selection (half storage, USHORT->R8 narrowing) must use
+// the union so components 1..3 cannot overflow the chosen representation.
+static void UnionComponentRange(
+  const double scalarRange[2], const double (&componentRange)[4][2],
+  int numComponents, double out[2])
+{
+  out[0] = scalarRange[0];
+  out[1] = scalarRange[1];
+  for (int c = 1; c < std::min(4, numComponents); ++c)
+  {
+    out[0] = std::min(out[0], componentRange[c][0]);
+    out[1] = std::max(out[1], componentRange[c][1]);
+  }
+}
+
 //------------------------------------------------------------------------------
 // Generic scalar conversion loop: source type -> writer callback
 template <typename SrcType, typename Writer>
@@ -1132,14 +1148,15 @@ static VolumeFormat ChooseVolumeFormat(
     case VTK_SHORT:
       // Signed 16-bit data stored as signed-normalized (OpenGL R16_SNORM
       // parity): the raw short bits upload directly, the GPU normalizes each
-      // value v to v/32767, and the shader un-normalizes back to the [0,1]
-      // scalar range via scalarMin/scalarMax. Unlike half-float storage this
-      // keeps every short value exact -- half loses the low bit above 2048
-      // (ulp 2), which rounds odd label values down one entry and shifts the
-      // transfer-function sample (e.g. label 4001 -> 4000 -> transparent).
+      // value v to v/32767 (matching vtkOpenGLTextureCPUNormalization), and the
+      // shader un-normalizes back to the [0,1] scalar range via
+      // scalarMin/scalarMax. Unlike half-float storage this keeps every short
+      // value exact -- half loses the low bit above 2048 (ulp 2), which rounds
+      // odd label values down one entry and shifts the transfer-function sample
+      // (e.g. label 4001 -> 4000 -> transparent).
       fmt.BytesPerComponent = 2;
       fmt.NeedsConversion = false;
-      fmt.NormalizationFactor = 32768.0f;
+      fmt.NormalizationFactor = 32767.0f;
       switch (componentsForFormat)
       {
         case 1: fmt.Format = MTLPixelFormatR16Snorm; break;
@@ -2561,6 +2578,14 @@ bool vtkMetalGPUVolumeRayCastMapper::EnsureImageSampleResources(
     {
       VolumePipelineKey k = { static_cast<uint32_t>(VolumePipelineType::ImageSampleBlit),
         MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid, 1, 0 };
+      // The key is dimension-independent, so a resize re-enters with the same
+      // key. Release the cache's previous +1 before overwriting it.
+      auto existing = this->PipelineCache.find(k);
+      if (existing != this->PipelineCache.end())
+      {
+        [(__bridge id)existing->second release];
+        this->PipelineCache.erase(existing);
+      }
       this->PipelineCache[k] = (__bridge void*)pso;
     }
     AssignRetainedMetalObject(this->ImageSamplePipeline, pso);
@@ -2720,11 +2745,26 @@ bool vtkMetalGPUVolumeRayCastMapper::EnsureSegResources(
   void* deviceVoid, void* mtlQueueVoid, int width, int height)
 {
   (void)mtlQueueVoid;
-  if (this->SegAtlasATexture && this->SegBuildComputePipeline &&
+  // The segment builder bakes fc_volRg8 / fc_volTransposed / fc_volTransposedY
+  // at creation, so the pipeline is only reusable while those inputs match.
+  const bool segRg8Active = VolumeRg8PairActive();
+  const int segAxisDepth = this->VolumeTextureAxisDepth;
+  const bool segPipelineValid =
+    this->SegBuildComputePipeline &&
+    this->SegBuildAxisDepth == segAxisDepth &&
+    this->SegBuildVolRg8 == (segRg8Active ? 1 : 0);
+  if (this->SegAtlasATexture && segPipelineValid &&
       this->SegMarchTexture &&
       this->SegAtlasWidth == width && this->SegAtlasHeight == height)
   {
     return true;
+  }
+
+  // Drop a pipeline built for a different orientation/RG8 mode before the
+  // create-if-null block below, so it is rebuilt with the current constants.
+  if (this->SegBuildComputePipeline && !segPipelineValid)
+  {
+    ReleaseMetalObject(this->SegBuildComputePipeline);
   }
 
   ReleaseMetalObject(this->SegAtlasATexture);
@@ -2818,9 +2858,9 @@ bool vtkMetalGPUVolumeRayCastMapper::EnsureSegResources(
       // marcher's bit for bit.
       MTLFunctionConstantValues* segFc =
         [[MTLFunctionConstantValues alloc] init];
-      BOOL segVolRg8 = VolumeRg8PairActive() ? YES : NO;
-      BOOL segTrX = (this->VolumeTextureAxisDepth == 1) ? YES : NO;
-      BOOL segTrY = (this->VolumeTextureAxisDepth == 2) ? YES : NO;
+      BOOL segVolRg8 = segRg8Active ? YES : NO;
+      BOOL segTrX = (segAxisDepth == 1) ? YES : NO;
+      BOOL segTrY = (segAxisDepth == 2) ? YES : NO;
       [segFc setConstantValue:&segVolRg8 type:MTLDataTypeBool
                      withName:@"fc_volRg8"];
       [segFc setConstantValue:&segTrX type:MTLDataTypeBool
@@ -2848,6 +2888,8 @@ bool vtkMetalGPUVolumeRayCastMapper::EnsureSegResources(
         return false;
       }
       AssignMetalObject(this->SegBuildComputePipeline, cps);
+      this->SegBuildAxisDepth = segAxisDepth;
+      this->SegBuildVolRg8 = segRg8Active ? 1 : 0;
     }
 
     this->SegAtlasWidth = width;
@@ -2898,10 +2940,13 @@ bool vtkMetalGPUVolumeRayCastMapper::CreateGlobalVolumeTexture(
   vtkIdType numTuples = std::min(scalars->GetNumberOfTuples(),
     static_cast<vtkIdType>(dims[0]) * dims[1] * dims[2]);
 
+  double formatRange[2];
+  UnionComponentRange(this->ScalarRange, this->ComponentScalarRange,
+    numComponents, formatRange);
   VolumeFormat fmtInfo = ChooseVolumeFormat(
-    dataType, numComponents, this->ScalarRange, this->PreferHalfPrecision);
+    dataType, numComponents, formatRange, this->PreferHalfPrecision);
   bool useHalf = this->PreferHalfPrecision &&
-    HalfRangeIsSafe(this->ScalarRange[0], this->ScalarRange[1]);
+    HalfRangeIsSafe(formatRange[0], formatRange[1]);
   this->ScalarNormalizationFactor = fmtInfo.NormalizationFactor;
 
   bool gpuConversionUsed = false;
@@ -3213,11 +3258,22 @@ bool vtkMetalGPUVolumeRayCastMapper::CreateGlobalVolumeTexture(
     id<MTLTexture> oldTex = (__bridge id<MTLTexture>)this->VolumeTexture;
     id<MTLTexture> tex = nil;
 
+    // Reuse only when the existing texture's usage/storage can satisfy this
+    // upload. A ShaderRead-only texture cannot be written by the GPU transpose
+    // compute pass, so matching dims/format alone is insufficient.
+    const MTLTextureUsage requiredUsage =
+      volTransposedGPU
+        ? (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite)
+        : MTLTextureUsageShaderRead;
+    const MTLStorageMode requiredStorage = MTLStorageModePrivate;
+
     if (oldTex &&
         oldTex.width == static_cast<NSUInteger>(upDims[0]) &&
         oldTex.height == static_cast<NSUInteger>(upDims[1]) &&
         oldTex.depth == static_cast<NSUInteger>(upDims[2]) &&
-        oldTex.pixelFormat == upFormat)
+        oldTex.pixelFormat == upFormat &&
+        (oldTex.usage & requiredUsage) == requiredUsage &&
+        oldTex.storageMode == requiredStorage)
     {
       tex = oldTex;
     }
@@ -3723,6 +3779,8 @@ void vtkMetalGPUVolumeRayCastMapper::ReleaseSegmentResources()
   // re-allocating per frame; do not release it here.
   this->SegAtlasWidth = 0;
   this->SegAtlasHeight = 0;
+  this->SegBuildAxisDepth = -1;
+  this->SegBuildVolRg8 = -1;
   this->SegPoolCapWords = 0;
   this->SegCacheValid = false;
   this->SegCacheWidth = 0;
@@ -3812,6 +3870,8 @@ void vtkMetalGPUVolumeRayCastMapper::ReleaseGraphicsResources(vtkWindow* vtkNotU
   ReleaseMetalObject(this->DilateComputePipeline);
   ReleaseMetalObject(this->BlockReduceComputePipeline);
   ReleaseMetalObject(this->MipBlockReduceComputePipeline);
+  ReleaseMetalObject(this->SuperReduceComputePipeline);
+  ReleaseMetalObject(this->TransposeComputePipeline);
   // SegDebugStageBuffer is owned by segment resources; released via
   // ReleaseSegmentResources below to keep Private-heap purge centralized.
 
@@ -3850,6 +3910,9 @@ void vtkMetalGPUVolumeRayCastMapper::ReleaseGraphicsResources(vtkWindow* vtkNotU
   // previously leaked across ReleaseGraphicsResources — the reboot-only clog
   // root cause.
   this->ReleaseSegmentResources();
+  // SegDummyBuffer is intentionally kept across PurgeCaches, but it must be
+  // released at full teardown.
+  ReleaseMetalObject(this->SegDummyBuffer);
 
   for (int i = 0; i < 3; ++i)
   {
@@ -4066,6 +4129,9 @@ bool vtkMetalGPUVolumeRayCastMapper::EnsureEffectiveInput()
       this->EffectiveInput = img;
       this->EffectiveInputTime.Modified();
     }
+    // Record the source so the reuse check above hits on later frames (and so a
+    // stale proxy source is not treated as current).
+    this->EffectiveInputSource = dataSet;
     this->RectilinearInput = false;
     return true;
   }
@@ -4375,11 +4441,15 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateVolumeTexture(
         this->ModelBounds[5] = vb.Max[2];
       }
 
-      // Select optimal texture format for this data type
+      // Select optimal texture format for this data type. Use the union of the
+      // component ranges so components 1..3 cannot overflow the representation.
+      double formatRange[2];
+      UnionComponentRange(this->ScalarRange, this->ComponentScalarRange,
+        numComponents, formatRange);
       VolumeFormat fmtInfo = ChooseVolumeFormat(
-        dataType, numComponents, this->ScalarRange, this->PreferHalfPrecision);
+        dataType, numComponents, formatRange, this->PreferHalfPrecision);
       bool useHalf = this->PreferHalfPrecision &&
-        HalfRangeIsSafe(this->ScalarRange[0], this->ScalarRange[1]);
+        HalfRangeIsSafe(formatRange[0], formatRange[1]);
       this->ScalarNormalizationFactor = fmtInfo.NormalizationFactor;
 
       bool gpuConversionUsed = false;
@@ -4735,11 +4805,24 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateVolumeTexture(
       id<MTLTexture> oldTex = (__bridge id<MTLTexture>)this->VolumeTexture;
       id<MTLTexture> tex = nil;
 
+      // Reuse only when usage/storage also match (see CreateGlobalVolumeTexture
+      // above). The GPU transpose pass needs ShaderWrite, and TR_GPU selects
+      // shared staging-backed storage.
+      const MTLTextureUsage requiredUsage =
+        volTransposedGPU
+          ? (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite)
+          : MTLTextureUsageShaderRead;
+      const MTLStorageMode requiredStorage =
+        getenv("VTK_METAL_TEST_TR_GPU") ? MTLStorageModeShared
+                                        : MTLStorageModePrivate;
+
       if (oldTex &&
           oldTex.width == static_cast<NSUInteger>(upDims[0]) &&
           oldTex.height == static_cast<NSUInteger>(upDims[1]) &&
           oldTex.depth == static_cast<NSUInteger>(upDims[2]) &&
-          oldTex.pixelFormat == upFormat)
+          oldTex.pixelFormat == upFormat &&
+          (oldTex.usage & requiredUsage) == requiredUsage &&
+          oldTex.storageMode == requiredStorage)
       {
         tex = oldTex;
       }
@@ -5362,7 +5445,7 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateTransferFunctionTexture(
     }
 
     bool doCompReload = (this->ComponentTransferFunctionTexture1 == nullptr) ||
-      compChanged || compRangeChanged || blendModeChanged;
+      compChanged || compRangeChanged || blendModeChanged || sampleDistChanged;
     for (int c = 1; c < std::min(4, this->VolumeNumComponents); ++c)
     {
       vtkColorTransferFunction* cf = property->GetRGBTransferFunction(c);
@@ -5991,7 +6074,7 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateLabelMapTransferTexture(
     (labels.size() != this->LastLabelMapLabelCount);
 
   bool doReload = (this->LabelMapTransferTexture == nullptr);
-  doReload |= (latestMTime > this->MaskUpdateTime.GetMTime());
+  doReload |= (latestMTime > this->LabelMapTransferUpdateTime.GetMTime());
   doReload |= scalarRangeChanged;
   doReload |= labelSetChanged;
 
@@ -6097,7 +6180,7 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateLabelMapTransferTexture(
       this->LastLabelMapScalarRange[1] = this->ScalarRange[1];
       this->LastLabelMapMaxLabel = maxLabel;
       this->LastLabelMapLabelCount = labels.size();
-      this->MaskUpdateTime.Modified();
+      this->LabelMapTransferUpdateTime.Modified();
     }
   }
 
@@ -6134,50 +6217,11 @@ void vtkMetalGPUVolumeRayCastMapper::SetMaskUniforms(void* uniforms, vtkVolume* 
     }
     else
     {
-      u->MaskScale = 1.0f;  // Default scale for unsigned char mask
-      u->MaskBias = 0.0f;   // Default bias for unsigned char mask
-
-      // Compute mask scale/bias based on the mask data type
-      int cellFlag = 0;
-      vtkDataArray* arr = this->GetScalars(
-        maskInput, this->ScalarMode, this->ArrayAccessMode,
-        this->ArrayId, this->ArrayName, cellFlag);
-      if (arr)
-      {
-        int dataType = arr->GetDataType();
-        if (dataType == VTK_UNSIGNED_CHAR)
-        {
-          u->MaskScale = 1.0f / 255.0f;
-          u->MaskBias = 0.0f;
-        }
-        else if (dataType == VTK_CHAR)
-        {
-          u->MaskScale = 2.0f / 255.0f;
-          u->MaskBias = -1.0f;
-        }
-        else if (dataType == VTK_UNSIGNED_SHORT)
-        {
-          u->MaskScale = 1.0f / 65535.0f;
-          u->MaskBias = 0.0f;
-        }
-        else if (dataType == VTK_SHORT)
-        {
-          u->MaskScale = 2.0f / 65535.0f;
-          u->MaskBias = -1.0f;
-        }
-        else
-        {
-          // For float or other types, compute from range
-          double range[2];
-          arr->GetRange(range);
-          double dataRange = range[1] - range[0];
-          if (dataRange > 0.0)
-          {
-            u->MaskScale = static_cast<float>(1.0 / dataRange);
-            u->MaskBias = static_cast<float>(-range[0] / dataRange);
-          }
-        }
-      }
+      // MaskScale/MaskBias are derived from the actual uploaded texture format
+      // below (R8Unorm / R16Unorm / R32Float); no separate data-type precompute
+      // is needed here.
+      u->MaskScale = 1.0f;
+      u->MaskBias = 0.0f;
 
       // Get the number of labels for quantization
       // numLabels = maxLabel + 1, so the shader can use label indices directly.
@@ -6232,7 +6276,12 @@ void vtkMetalGPUVolumeRayCastMapper::ReleaseMaskResources()
 //------------------------------------------------------------------------------
 bool vtkMetalGPUVolumeRayCastMapper::EnsureMinMaxComputePipelines(void* mtlDeviceVoid)
 {
-  if (this->MinMaxComputePipeline && this->DilateComputePipeline)
+  // The body below creates all five pipelines on any successful call. Require
+  // all of them here so a partial failure (e.g. a block/super kernel) cannot
+  // be masked by a later early return that only checks the first two.
+  if (this->MinMaxComputePipeline && this->DilateComputePipeline &&
+      this->BlockReduceComputePipeline && this->MipBlockReduceComputePipeline &&
+      this->SuperReduceComputePipeline)
   {
     return true;
   }
@@ -7373,7 +7422,7 @@ void vtkMetalGPUVolumeRayCastMapper::SetClippingPlaneUniforms(
     numPlanes++;
   }
 
-  if (this->ClippingPlanes->GetNumberOfItems() >= 8)
+  if (this->ClippingPlanes->GetNumberOfItems() > 8)
   {
     vtkWarningMacro("More than 8 clipping planes provided; extras ignored.");
   }
@@ -8114,6 +8163,18 @@ void* vtkMetalGPUVolumeRayCastMapper::GetOrCreateVolumePipeline(
   const int cameraOv = VolumeEnvTriState("VTK_METAL_TEST_CAMERA_INSIDE");
   const bool depthKey = (depthOv >= 0) ? (depthOv != 0) : this->DepthKeyActive;
   const bool cameraKey = (cameraOv >= 0) ? (cameraOv != 0) : this->CameraKeyActive;
+  // Segment-consume gate. Only the RTT-family binders wire up the segment
+  // buffer/texture slots, so the PSO key bit and the fc_segHop function
+  // constant must both be scoped to exactly these types (otherwise a
+  // non-RTT pipeline with segment resources present would compile with the
+  // consume path but share a cache key with one that didn't).
+  const bool segHopActive =
+    (type == static_cast<uint32_t>(VolumePipelineType::RenderToImage) ||
+     type == static_cast<uint32_t>(VolumePipelineType::RayAtlas) ||
+     type == static_cast<uint32_t>(VolumePipelineType::OffscreenLayer)) &&
+    VolumeSegWanted() && !VolumeSegConsumeSuppressed() &&
+    this->SegBuildComputePipeline != nullptr &&
+    this->SegAtlasATexture != nullptr;
   VolumePipelineKey key = { type, colorFormat, depthFormat, sampleCount, featureMask,
     // featureMaskExtra: low bits carry the volume orientation code
     // (VolumeTextureAxisDepth 0/1/2), bit 2 the block-summary walk gate —
@@ -8126,16 +8187,15 @@ void* vtkMetalGPUVolumeRayCastMapper::GetOrCreateVolumePipeline(
         this->MinMaxSuperTexture != nullptr) ? 8u : 0u) |
       // §35.14 segment consume gate — bit 16, RTT-family pipelines only (the
       // fullscreen/selection binders do not bind the segment buffer slots).
-      (((type == static_cast<uint32_t>(VolumePipelineType::RenderToImage) ||
-         type == static_cast<uint32_t>(VolumePipelineType::RayAtlas) ||
-         type == static_cast<uint32_t>(VolumePipelineType::OffscreenLayer)) &&
-        VolumeSegWanted() && !VolumeSegConsumeSuppressed() &&
-        this->SegBuildComputePipeline != nullptr &&
-        this->SegAtlasATexture != nullptr) ? 16u : 0u) |
-      // SD-aware batch cap — bit 32 (fc_fineSD): fine SD <1.5 → shade cap 2 vs 4
-      ((this->SampleDistance < 1.5f) ? 32u : 0u) |
-      // Grad variants — bit 128 (fc_grad4) and 512 (fc_gradNearest)
+      (segHopActive ? 16u : 0u) |
+      // SD-aware batch cap — bit 32 (fc_fineSD): must use the same threshold
+      // as the fc_fineSD function constant below (<0.75), otherwise SD 1.0
+      // and 0.5 share a key while needing different constants.
+      ((this->SampleDistance < 0.75f) ? 32u : 0u) |
+      // Grad variants — bit 128 (fc_grad4), 256 (fc_gradFloat) and 512
+      // (fc_gradNearest)
       ((std::getenv("VTK_METAL_TEST_GRAD4") != nullptr) ? 128u : 0u) |
+      ((std::getenv("VTK_METAL_TEST_GRAD_FLOAT") != nullptr) ? 256u : 0u) |
       ((std::getenv("VTK_METAL_TEST_GRAD_NEAREST") != nullptr) ? 512u : 0u) |
       // §38 TF-adaptive exit threshold — bit 64 (fc_exitTheta): pipelines
       // with a uniform-supplied saturation exit must not share with the
@@ -8335,10 +8395,9 @@ void* vtkMetalGPUVolumeRayCastMapper::GetOrCreateVolumePipeline(
                        withName:@"fc_mmSuper"];
     // §35.14 async segment pre-pass consume (fc_segHop, featureMaskExtra bit
     // 16): compile-time switch between the legacy preamble walk and the
-    // streaming gap consume fed by volume_segment_build.
-    BOOL segHop = ((VolumeSegWanted() && !VolumeSegConsumeSuppressed() &&
-                    this->SegBuildComputePipeline != nullptr &&
-                    this->SegAtlasATexture != nullptr)) ? YES : NO;
+    // streaming gap consume fed by volume_segment_build. Same predicate as the
+    // key bit so the cached PSO always matches the compiled constants.
+    BOOL segHop = segHopActive ? YES : NO;
     [constants setConstantValue:&segHop type:MTLDataTypeBool
                        withName:@"fc_segHop"];
     // §38 TF-adaptive exit threshold (fc_exitTheta, key bit 64): compile-time
@@ -8607,7 +8666,9 @@ void vtkMetalGPUVolumeRayCastMapper::BindEncoderResources(
   // declared fragment parameters stay valid even when the feature is off.
   if (!this->SegDummyBuffer)
   {
-    AssignRetainedMetalObject(this->SegDummyBuffer,
+    // newBufferWithLength: returns +1; AssignMetalObject takes ownership of
+    // that reference (AssignRetainedMetalObject would add a second retain).
+    AssignMetalObject(this->SegDummyBuffer,
       [[encoder device] newBufferWithLength:16
                                     options:MTLResourceStorageModeShared]);
   }
@@ -10664,9 +10725,9 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
         if (VolumeSlabSpatial())
         {
           const int slabAxis = VolumeSlabAxis(uniforms.CameraVolumePos);
-          raysAscending =
-            (uniforms.CameraVolumePos[slabAxis] <
-             0.5f * (uniforms.VolumeBoundsMin[slabAxis] + uniforms.VolumeBoundsMax[slabAxis]));
+          // CameraVolumePos is normalized volume space ([0,1]); comparing it
+          // against physical model bounds would be dimensionally wrong.
+          raysAscending = (uniforms.CameraVolumePos[slabAxis] < 0.5f);
         }
         const int slabStart = raysAscending ? 0 : numSlabs - 1;
         const int slabStep = raysAscending ? 1 : -1;
@@ -10702,6 +10763,9 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
 
           this->BindEncoderResources(slabEnc, uniformBuf, directPso, true);
           [slabEnc setFragmentTexture:feedback atIndex:15];
+          // BindEncoderResources does not touch fragment buffer 4; the slab
+          // passes need the same light uniforms as the single-pass path.
+          [slabEnc setFragmentBytes:&lightUniforms length:sizeof(lightUniforms) atIndex:4];
 
           this->DrawBlocks(slabEnc, uniformBuf, ren, vol, &uniforms, invModelMatrix, s, numSlabs);
           [slabEnc endEncoding];
@@ -10713,6 +10777,10 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
         AssignRetainedMetalObject(this->ImageSampleColorTexture, finalTex);
         this->ImageSampleFBOWidth = renderWidth;
         this->ImageSampleFBOHeight = renderHeight;
+        // The slab ping-pong targets are BGRA8Unorm, not the RGBA16Float that
+        // EnsureImageSampleResources expects; record the alias format so the
+        // reuse check does not treat this texture as a valid RGBA16Float target.
+        this->ImageSamplePixelFormat = MTLPixelFormatBGRA8Unorm;
       }
       else if (!selectionRender &&
                this->GetBlendMode() == vtkVolumeMapper::COMPOSITE_BLEND &&
@@ -10907,6 +10975,8 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
         AssignRetainedMetalObject(this->ImageSampleColorTexture, target);
         this->ImageSampleFBOWidth = renderWidth;
         this->ImageSampleFBOHeight = renderHeight;
+        // SegMarchTexture is RGBA16Float, matching the default target format.
+        this->ImageSamplePixelFormat = MTLPixelFormatRGBA16Float;
         } // segSkipMarch
       }
       else

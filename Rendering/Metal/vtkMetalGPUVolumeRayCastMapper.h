@@ -371,6 +371,8 @@ private:
   void* SegDummyBuffer = nullptr;        // id<MTLBuffer> 16B zeros bound at slots 6/7 when disabled
   void* SegMarchTexture = nullptr;       // id<MTLTexture> 2D RGBA16Float offscreen march target
   void* SegBuildComputePipeline = nullptr; // id<MTLComputePipelineState> — volume_segment_build
+  int SegBuildAxisDepth = -1;  // VolumeTextureAxisDepth baked into SegBuildComputePipeline
+  int SegBuildVolRg8 = -1;     // VolumeRg8PairActive() baked into SegBuildComputePipeline
   int SegAtlasWidth = 0;
   int SegAtlasHeight = 0;
   std::atomic<uint32_t> SegLastClaimWords{0}; // TEMP-DIAG §35.14
@@ -400,6 +402,7 @@ private:
   void* LabelMapTransferTexture = nullptr; // id<MTLTexture> (2D) — label map transfer function
   void* LabelMapGradientOpacityTexture = nullptr; // id<MTLTexture> (2D) — label map gradient opacity
   vtkTimeStamp MaskUpdateTime;
+  vtkTimeStamp LabelMapTransferUpdateTime; // separate from MaskUpdateTime
   int LastLabelMapMaxLabel = -1;
   size_t LastLabelMapLabelCount = 0;
 
