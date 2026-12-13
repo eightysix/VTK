@@ -117,6 +117,7 @@ The second-pass critique correctly caught the `VTK_POINTS` false positive and th
 - **Where:** `BuildGeometryBuffers:5422-5424`.
 - **Issue:** for `VTK_WIREFRAME` with `useGPUTess`, `encWireframe` sets `HasLines = true` and `gpuTessUsed = true` (`:5390, :5398`); the `GetLines()` block is gated by `(!gpuTessUsed || (representation == VTK_SURFACE && !HasLines))` → false, so explicit lines are skipped.
 - **Fix:** run the explicit-line extraction independently of the polygon-wireframe tessellation result, or merge both line sets.
+- **Resolution (applied):** when `representation == VTK_WIREFRAME` and explicit `Lines` are present, GPU tessellation is disabled so the CPU builder runs, which emits both the polygon wireframe edges and the explicit Lines. This avoids a GPU-side merge of two line buffers and only affects the (rare) large wireframe-plus-lines case; surface GPU tessellation (including surface + explicit Lines) is unchanged.
 
 ### P1-7. `edgeTubes` ignores `LineJoin` — CONFIRMED (stale-pipeline variant)
 - **Where:** `drawEdgeOverlay` tube branch picks `MiterJoinLinePipeline*` whenever the pointer is non-nil (`:3089-3102`) without checking `act->GetProperty()->GetLineJoin()`. Pipeline creation (`:3820-3827`) *does* check the join. Pipelines are not released on property change (`ReleaseBuffers` does not release pipelines), so a miter→round switch keeps rendering with the miter pipeline.
@@ -330,7 +331,7 @@ The second-pass critique correctly caught the `VTK_POINTS` false positive and th
 | Phase | Scope | State |
 | --- | --- | --- |
 | Phase 0 | P0-1 … P0-5 | Applied & verified (module 16/16, core 175/175, volume 97/97) |
-| Phase 1 | P1-1 … P1-11 | Applied except P1-6 (verified same suites) |
+| Phase 1 | P1-1 … P1-11 | Applied (all) |
 | Phase 2 | P2-1 … P2-7 | Applied: P2-1, P2-2, P2-3, P2-4, P2-5, P2-7 (clip-plane/VBO; `NEAR_PLANE` kept as GL parity). P2-6 accepted latent (fallback never bound; see below). |
 | Phase 3 | P3 hygiene | Partial: duplicate include, MTime types, `new[]`→`vector`, strict-aliasing cast applied; rest pending |
 

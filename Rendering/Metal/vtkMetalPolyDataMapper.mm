@@ -5393,9 +5393,15 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
   // strips below) whenever strips are present.
   vtkCellArray* strips = polydata->GetStrips();
   const bool hasStrips = strips && strips->GetNumberOfCells() > 0;
+  // P1-6: the GPU wireframe tessellation replaces the CPU line builder, so
+  // explicit Lines would be dropped. Fall back to the CPU path (which builds
+  // both the polygon wireframe and the explicit Lines) when both are present.
+  vtkCellArray* explicitLines = polydata->GetLines();
+  const bool hasExplicitLines = explicitLines && explicitLines->GetNumberOfCells() > 0;
   vtkIdType numPolyPts = polydata->GetNumberOfPoints();
   bool useGPUTess = cellFlag == 0 && normalArray && (numPolyPts > 1000) &&
-    !hasCellAssociatedExtraAttrs && !useScalarLUT && !hasStrips;
+    !hasCellAssociatedExtraAttrs && !useScalarLUT && !hasStrips &&
+    !(representation == VTK_WIREFRAME && hasExplicitLines);
   bool gpuTessUsed = false;
 
   if (useGPUTess)
