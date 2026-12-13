@@ -5555,7 +5555,14 @@ inline half4 marchVolumeUnified(
                 mv9Blk = newBlk;
                 float bsv = minMaxBlockTexture.sample(sNearest,
                     (float3(mv9Blk) + 0.5f) / mmBlkDimF, level(0)).r;
-                mv9BlkState = bsv > 0.75 ? 1 : (bsv < 0.25 ? 2 : 0);
+                // Empty (1.0) → leap; any non-empty block (mixed 0.5 or
+                // all-solid 0.0) → suspend the per-cell walk. The walk only
+                // certifies additional empty cells, so skipping it never
+                // changes output, and for the sparse lattices that use this
+                // path it is net-negative (it costs more than the few skips
+                // it finds). Restricting the suspend to all-solid blocks made
+                // the common mixed blocks pay that walk every step (~2x).
+                mv9BlkState = bsv > 0.75 ? 1 : 2;
               }
               if (useMinMaxSuper)
               {
@@ -5599,10 +5606,11 @@ inline half4 marchVolumeUnified(
               }
               if (mv9BlkState == 2)
               {
-                // All-solid block: every fine fetch inside would end the skip
-                // loop anyway — stop preamble skipping and let the batches
-                // composite these steps normally. The cached state makes the
-                // re-check after each batch nearly free.
+                // Non-empty block (mixed or all-solid): every fine fetch
+                // inside would end the skip loop anyway — stop preamble
+                // skipping and let the batches composite these steps normally.
+                // The cached state makes the re-check after each batch nearly
+                // free.
                 break;
               }
             }
@@ -8382,12 +8390,14 @@ kernel void volume_dilate_minmax(
 
 // Two-level occupancy summary (VTK_METAL_TEST_MM_BLOCKS): one thread per
 // block texel of the DILATED fine lattice; writes a three-state mark per
-// block — 1.0 all-empty (leap through it), 0.0 mixed (per-cell walk),
-// 0.5 all-solid (no cell can be skipped: suspend per-cell checking until the
-// block boundary). blockSize arrives as a single uint. emptyCount accumulates
-// the number of all-empty blocks so the CPU can gate the walk off for
-// transfer functions whose lattices are too solid for skipping to pay (a
-// static per-TF decision, resolved once per rebuild).
+// block — 1.0 all-empty (leap through it), 0.5 mixed, 0.0 all-solid. The MV9
+// reader leaps empty blocks and suspends the in-block per-cell walk for both
+// non-empty states (all-solid has no cell to skip; mixed yields too few skips
+// to repay the walk on the sparse lattices that use this path). blockSize
+// arrives as a single uint. emptyCount accumulates the number of all-empty
+// blocks so the CPU can gate the walk off for transfer functions whose
+// lattices are too solid for skipping to pay (a static per-TF decision,
+// resolved once per rebuild).
 kernel void volume_reduce_minmax_blocks(
     texture3d<float, access::read> fine [[texture(0)]],
     texture3d<float, access::write> blocks [[texture(1)]],
@@ -8416,8 +8426,10 @@ kernel void volume_reduce_minmax_blocks(
     }
   }
 
-  // State codes consumed by every reader: 1.0 empty, 0.5 mixed, 0.0 solid
-  // (readers test > 0.75 for empty and < 0.25 for solid).
+  // State codes: 1.0 empty (leap), 0.5 mixed, 0.0 all-solid. The MV9 reader
+  // leaps empty blocks (all cells empty) and suspends the in-block fine walk
+  // for both non-empty states (a mixed block can only yield a handful of
+  // skips, so walking it is net-negative on the sparse lattices this serves).
   blocks.write(allEmpty ? 1.0 : (allSolid ? 0.0 : 0.5), gid);
   if (allEmpty) {
     atomic_fetch_add_explicit(emptyCount, 1u, memory_order_relaxed);
@@ -8464,7 +8476,7 @@ kernel void volume_reduce_minmax_mipblocks(
     }
   }
 
-  // State codes consumed by every reader: 1.0 empty, 0.5 mixed, 0.0 solid.
+  // State codes: 1.0 empty, 0.5 mixed, 0.0 all-solid (see the block reducer).
   pyr.write(allEmpty ? 1.0 : (allSolid ? 0.0 : 0.5), gid, dstLod);
   if (allEmpty) {
     atomic_fetch_add_explicit(emptyCount, 1u, memory_order_relaxed);
