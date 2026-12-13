@@ -357,7 +357,7 @@ Status legend: **CONFIRMED** = matches source; **CONFIRMED (severity/location ad
 **Pending:** Phase 2 (P2-1 … P2-7). P1-14 is now closed (`32767` matches the
 OpenGL CPU normalization).
 
-### Phase 2 — Hygiene (commits `05f689df46`, `dab21aef59`, `24424a34fe`, `de9252c3d5`, `96deb41388`)
+### Phase 2 — Hygiene (commits `05f689df46`, `dab21aef59`, `24424a34fe`, `de9252c3d5`, `96deb41388`, `c119c60d9a`)
 
 | Item | Fix applied | State |
 | --- | --- | --- |
@@ -367,7 +367,7 @@ OpenGL CPU normalization).
 | P2-4 | Normal-compute, conversion, and segment-builder dispatches clamp against `[pso maxTotalThreadsPerThreadgroup]`. | Done |
 | P2-5 | Debug `fopen` dumps null-checked; volume/2D-TF/Y-axis/mask/min-max `GetVoidPointer` results guarded. | Done |
 | P2-6 | Removed the duplicate max-chord clamp, an unused `bsZ`, and a duplicated `ResolveNumSlabs` call. | Done |
-| P2-7 | Feature-mask assembly (`BuildVolumeFeatureMask`), the segment-builder pass (`EncodeSegmentBuilder`), the ray-atlas pass (`EncodeRayAtlasPass`), and proxy-box construction (`BuildVolumeBoundsBoxPolyData`) deduplicated. CreateGlobal/Update upload bodies and the polydata→vertex/index extraction remain duplicated. | Partial |
+| P2-7 | Feature-mask assembly (`BuildVolumeFeatureMask`), the segment-builder pass (`EncodeSegmentBuilder`), the ray-atlas pass (`EncodeRayAtlasPass`), proxy-box construction (`BuildVolumeBoundsBoxPolyData`), and proxy vertex/index upload (`UploadProxyGeometryFromPolyData`) deduplicated. The CreateGlobal/Update volume upload bodies remain duplicated. | Partial |
 
 **Phase 2 verification:** build success; tests volume **97/97**, core
 **175/175**, module **16/16**; bench `standard` profile reported `PASS` with
