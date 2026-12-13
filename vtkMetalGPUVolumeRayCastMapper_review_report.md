@@ -356,3 +356,20 @@ Status legend: **CONFIRMED** = matches source; **CONFIRMED (severity/location ad
 
 **Pending:** Phase 2 (P2-1 … P2-7). P1-14 is now closed (`32767` matches the
 OpenGL CPU normalization).
+
+### Phase 2 — Hygiene (commit `05f689df46`, partial)
+
+| Item | Fix applied | State |
+| --- | --- | --- |
+| P2-1 | Released `MTLCompileOptions` and `segFc`; released failed slab/segment partial allocations and the staging buffer on the volume-texture creation failure path. | Done |
+| P2-3 | Default-on `[TR]` GPU-transpose and `[march] fc_doExit` prints are now behind their debug envs. | Done |
+| P2-5 | Debug `fopen` dumps null-checked before `fwrite`/`fclose`. | Partial (`GetVoidPointer` guards deferred) |
+| P2-6 | Removed the duplicate max-chord clamp, an unused `bsZ`, and a duplicated `ResolveNumSlabs` call. | Done |
+| P2-2 | Pre-warm ordering (warm after final key state) — deferred; touches the hot path and needs its own benchmark pass. | Deferred |
+| P2-4 | Threadgroup clamping against `maxTotalThreadsPerThreadgroup` — deferred; current 8³/512 sizes are safe on Apple GPUs. | Deferred |
+| P2-7 | Upload/seg/box/mask assembly deduplication — deferred; large, behavior-preserving refactor. | Deferred |
+
+**Phase 2 verification:** build success; tests volume **97/97**, core
+**175/175**, module **16/16**; bench `standard` profile reported `PASS` with
+all twelve cases passing (largest delta `dicom-y-1024-sd4` at −10.9% ratio,
+Metal −3.2%).
