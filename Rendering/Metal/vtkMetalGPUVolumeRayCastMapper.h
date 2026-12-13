@@ -27,6 +27,7 @@ class vtkDataArray;
 class vtkDataSet;
 class vtkImageData;
 class vtkPiecewiseFunction;
+class vtkPolyData;
 class vtkRenderWindow;
 class vtkUnsignedCharArray;
 class vtkVolume;
@@ -739,6 +740,11 @@ private:
     vtkRenderer* ren, vtkVolume* vol, VolumeMapperUniforms* uniforms,
     vtkMatrix4x4* invModelMatrix, uint32_t featureMask, int width, int height,
     void* atlasA, void* atlasB, void* atlasC);
+
+  // Extract float32 vertices + triangle indices from a proxy polydata and
+  // upload them to the shared vertex/index buffers. Returns false on failure.
+  bool UploadProxyGeometryFromPolyData(void* device, vtkPolyData* pd,
+    const char* emptyMessage, bool dumpVertices);
 
   // Volume light uniforms for multi-light shading support.
   struct VolumeLightData {

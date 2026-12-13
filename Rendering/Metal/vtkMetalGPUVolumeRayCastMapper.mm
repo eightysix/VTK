@@ -7696,6 +7696,102 @@ static void BuildVolumeBoundsBoxPolyData(vtkPolyData* boxSource, const double bo
 }
 
 //------------------------------------------------------------------------------
+bool vtkMetalGPUVolumeRayCastMapper::UploadProxyGeometryFromPolyData(
+  void* deviceVoid, vtkPolyData* pd, const char* emptyMessage, bool dumpVertices)
+{
+  vtkPoints* points = pd->GetPoints();
+  vtkCellArray* polys = pd->GetPolys();
+
+  // OpenGL parity: GL uploads the double points as float32. Mirror that here.
+  std::vector<float> vertices;
+  vertices.reserve(points->GetNumberOfPoints() * 3);
+  for (vtkIdType i = 0; i < points->GetNumberOfPoints(); ++i)
+  {
+    double pt[3];
+    points->GetPoint(i, pt);
+    vertices.push_back(static_cast<float>(pt[0]));
+    vertices.push_back(static_cast<float>(pt[1]));
+    vertices.push_back(static_cast<float>(pt[2]));
+  }
+
+  // Emit the first 3 vertex ids of every cell in order.
+  std::vector<unsigned int> indices;
+  vtkIdType npts;
+  const vtkIdType* pts;
+  polys->InitTraversal();
+  while (polys->GetNextCell(npts, pts))
+  {
+    if (npts < 3) continue;
+    indices.push_back(static_cast<unsigned int>(pts[0]));
+    indices.push_back(static_cast<unsigned int>(pts[1]));
+    indices.push_back(static_cast<unsigned int>(pts[2]));
+  }
+
+  if (indices.empty())
+  {
+    vtkErrorMacro(<< emptyMessage);
+    return false;
+  }
+
+  this->IndexCount = static_cast<int>(indices.size());
+
+  if (this->VertexBuffer)
+  {
+    ReleaseMetalObject(this->VertexBuffer);
+  }
+  if (this->IndexBuffer)
+  {
+    ReleaseMetalObject(this->IndexBuffer);
+  }
+
+  id<MTLDevice> device = (__bridge id<MTLDevice>)deviceVoid;
+  {
+    id<MTLBuffer> vbuf = [device newBufferWithBytes:vertices.data()
+                                            length:vertices.size() * sizeof(float)
+                                           options:MTLResourceStorageModeShared];
+    if (!vbuf)
+    {
+      vtkErrorMacro("Failed to create vertex buffer");
+      return false;
+    }
+    AssignMetalObject(this->VertexBuffer, vbuf);
+  }
+
+  if (dumpVertices &&
+      getenv("VTK_METAL_TEST_DUMP_UNIFORMS") && !getenv("VTK_METAL_TEST_DUMP_VERT_DONE"))
+  {
+    setenv("VTK_METAL_TEST_DUMP_VERT_DONE", "1", 1);
+    FILE* f = fopen("/tmp/app_verts.bin", "wb");
+    if (f)
+    {
+      fwrite(vertices.data(), 1, vertices.size() * sizeof(float), f);
+      fclose(f);
+    }
+    f = fopen("/tmp/app_idxs.bin", "wb");
+    if (f)
+    {
+      fwrite(indices.data(), 1, indices.size() * sizeof(unsigned int), f);
+      fclose(f);
+    }
+    fprintf(stderr, "dumped %zu verts %zu idxs\n", vertices.size(), indices.size());
+  }
+
+  {
+    id<MTLBuffer> ibuf = [device newBufferWithBytes:indices.data()
+                                            length:indices.size() * sizeof(unsigned int)
+                                           options:MTLResourceStorageModeShared];
+    if (!ibuf)
+    {
+      vtkErrorMacro("Failed to create index buffer");
+      return false;
+    }
+    AssignMetalObject(this->IndexBuffer, ibuf);
+  }
+
+  return true;
+}
+
+//------------------------------------------------------------------------------
 bool vtkMetalGPUVolumeRayCastMapper::SetupBuffers(
   void* mtlDeviceVoid, vtkRenderer* ren, vtkVolume* vol, vtkImageData* input)
 {
@@ -7790,93 +7886,10 @@ bool vtkMetalGPUVolumeRayCastMapper::SetupBuffers(
         densifyPolyData->Update();
 
         vtkPolyData* finalPolyData = densifyPolyData->GetOutput();
-        vtkPoints* points = finalPolyData->GetPoints();
-        vtkCellArray* polys = finalPolyData->GetPolys();
-
-        // OpenGL parity: GL uploads the densified double points as float32
-        // (in_vertexPos). Mirror the exact float32 values here.
-        std::vector<float> vertices;
-        vertices.reserve(points->GetNumberOfPoints() * 3);
-        for (vtkIdType i = 0; i < points->GetNumberOfPoints(); ++i)
+        if (!this->UploadProxyGeometryFromPolyData((__bridge void*)device,
+              finalPolyData, "Densified proxy box produced no triangles", true))
         {
-          double pt[3];
-          points->GetPoint(i, pt);
-          vertices.push_back(static_cast<float>(pt[0]));
-          vertices.push_back(static_cast<float>(pt[1]));
-          vertices.push_back(static_cast<float>(pt[2]));
-        }
-
-        // All densified cells are triangles; emit their 3 vertex ids in order.
-        std::vector<unsigned int> indices;
-        vtkIdType npts;
-        const vtkIdType* pts;
-        polys->InitTraversal();
-        while (polys->GetNextCell(npts, pts))
-        {
-          if (npts < 3) continue;
-          indices.push_back(static_cast<unsigned int>(pts[0]));
-          indices.push_back(static_cast<unsigned int>(pts[1]));
-          indices.push_back(static_cast<unsigned int>(pts[2]));
-        }
-
-        if (indices.empty())
-        {
-          vtkErrorMacro("Densified proxy box produced no triangles");
           return false;
-        }
-
-        this->IndexCount = static_cast<int>(indices.size());
-
-        // Release old buffers
-        if (this->VertexBuffer)
-        {
-          ReleaseMetalObject(this->VertexBuffer);
-        }
-        if (this->IndexBuffer)
-        {
-          ReleaseMetalObject(this->IndexBuffer);
-        }
-
-        {
-          id<MTLBuffer> vbuf = [device newBufferWithBytes:vertices.data()
-                                                  length:vertices.size() * sizeof(float)
-                                                 options:MTLResourceStorageModeShared];
-          if (!vbuf)
-          {
-            vtkErrorMacro("Failed to create vertex buffer");
-            return false;
-          }
-          AssignMetalObject(this->VertexBuffer, vbuf);
-        }
-
-        if (getenv("VTK_METAL_TEST_DUMP_UNIFORMS") && !getenv("VTK_METAL_TEST_DUMP_VERT_DONE"))
-        {
-          setenv("VTK_METAL_TEST_DUMP_VERT_DONE", "1", 1);
-          FILE* f = fopen("/tmp/app_verts.bin", "wb");
-          if (f)
-          {
-            fwrite(vertices.data(), 1, vertices.size() * sizeof(float), f);
-            fclose(f);
-          }
-          f = fopen("/tmp/app_idxs.bin", "wb");
-          if (f)
-          {
-            fwrite(indices.data(), 1, indices.size() * sizeof(unsigned int), f);
-            fclose(f);
-          }
-          fprintf(stderr, "dumped %zu verts %zu idxs\n", vertices.size(), indices.size());
-        }
-
-        {
-          id<MTLBuffer> ibuf = [device newBufferWithBytes:indices.data()
-                                                  length:indices.size() * sizeof(unsigned int)
-                                                 options:MTLResourceStorageModeShared];
-          if (!ibuf)
-          {
-            vtkErrorMacro("Failed to create index buffer");
-            return false;
-          }
-          AssignMetalObject(this->IndexBuffer, ibuf);
         }
 
         this->CameraWasInsideInLastUpdate = false;
@@ -7963,85 +7976,11 @@ bool vtkMetalGPUVolumeRayCastMapper::SetupBuffers(
         densifyPolyData->Update();
 
         vtkPolyData* finalPolyData = densifyPolyData->GetOutput();
-        vtkPoints* points = finalPolyData->GetPoints();
-        vtkCellArray* polys = finalPolyData->GetPolys();
-
-        // OpenGL parity: upload the clipped/densified vertices in dataset
-        // (model) space directly — GL feeds this polydata's positions to the
-        // vertex shader as in_vertexPos without normalization. The vertex
-        // shader detects the camera-inside path via useCameraInsideNearClip and
-        // forwards in.position unchanged, so the interpolated fragment anchor is
-        // a dataset-space position just like GL's ip_vertexPos.
-        std::vector<float> vertices;
-        vertices.reserve(points->GetNumberOfPoints() * 3);
-
-        for (vtkIdType i = 0; i < points->GetNumberOfPoints(); ++i)
+        if (!this->UploadProxyGeometryFromPolyData((__bridge void*)device,
+              finalPolyData,
+              "Camera-inside clipped proxy produced no triangles", false))
         {
-          double pt[3];
-          points->GetPoint(i, pt);
-          vertices.push_back(static_cast<float>(pt[0]));
-          vertices.push_back(static_cast<float>(pt[1]));
-          vertices.push_back(static_cast<float>(pt[2]));
-        }
-
-        // Build the index list exactly like the OpenGL backend: the first 3
-        // vertices of every cell (densified triangles plus the clipped cap/side
-        // polygons that pass through densify un-triangulated).
-        std::vector<unsigned int> indices;
-        vtkIdType npts;
-        const vtkIdType* pts;
-
-        polys->InitTraversal();
-        while (polys->GetNextCell(npts, pts))
-        {
-          if (npts < 3) continue;
-          indices.push_back(static_cast<unsigned int>(pts[0]));
-          indices.push_back(static_cast<unsigned int>(pts[1]));
-          indices.push_back(static_cast<unsigned int>(pts[2]));
-        }
-
-        if (indices.empty())
-        {
-          vtkErrorMacro("Camera-inside clipped proxy produced no triangles");
           return false;
-        }
-
-        this->IndexCount = static_cast<int>(indices.size());
-
-        // Release old buffers
-        if (this->VertexBuffer)
-        {
-          ReleaseMetalObject(this->VertexBuffer);
-        }
-        if (this->IndexBuffer)
-        {
-          ReleaseMetalObject(this->IndexBuffer);
-        }
-
-        // Create new vertex buffer
-        {
-          id<MTLBuffer> vbuf = [device newBufferWithBytes:vertices.data()
-                                                  length:vertices.size() * sizeof(float)
-                                                 options:MTLResourceStorageModeShared];
-          if (!vbuf)
-          {
-            vtkErrorMacro("Failed to create vertex buffer");
-            return false;
-          }
-          AssignMetalObject(this->VertexBuffer, vbuf);
-        }
-
-        // Create new index buffer
-        {
-          id<MTLBuffer> ibuf = [device newBufferWithBytes:indices.data()
-                                                  length:indices.size() * sizeof(unsigned int)
-                                                 options:MTLResourceStorageModeShared];
-          if (!ibuf)
-          {
-            vtkErrorMacro("Failed to create index buffer");
-            return false;
-          }
-          AssignMetalObject(this->IndexBuffer, ibuf);
         }
 
         this->CameraWasInsideInLastUpdate = true;
