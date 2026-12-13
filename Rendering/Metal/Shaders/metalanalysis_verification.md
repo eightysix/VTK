@@ -590,8 +590,9 @@ Items marked **GL parity** were intentionally left matching
 - §5.1 performance/hygiene items: `constant` vs `const device` geometry
   bindings, point/line depth-output reduction, remaining per-vertex matrix
   multiplies, normalized min-max sampling, divergent `simd_min`, debug-path
-  gating, duplicated blanking, DOEXIT dead branches, and unused vertex
-  `clipPlanes` bindings.
+  gating, DOEXIT dead branches, and unused vertex `clipPlanes` bindings. (The
+  duplicated DOEXIT/baseline blanking blocks now call the shared `isBlanked`
+  helper.)
 
 ## Follow-up Session Status (2026-12-12)
 
@@ -674,6 +675,10 @@ Applied for the remaining §5.1 raymarch/batch items:
   workloads and staying dead-stripped unless `fc_fragBatch` explicitly selects
   them is correct. (The bench script strips `VTK_METAL_TEST_*`, so this ran the
   harness directly.)
+
+- **Blanking dedup.** The DOEXIT and baseline marches carried identical inline
+  center+6-neighbor blanking blocks; both now call the shared `isBlanked`
+  helper (marked `always_inline`) already used by MV9.
 
 Verification: shader compiles cleanly (only the pre-existing warnings). Default
 (variant 9) volume suite is 97/97. The forced `VTK_METAL_TEST_MARCH_VARIANT=7`

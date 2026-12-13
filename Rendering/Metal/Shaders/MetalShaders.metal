@@ -259,7 +259,7 @@ struct FragmentOutputNoDepth {
 
 // Blanking parity with the standard march: test the center plus the six axis
 // neighbors and use mode 1=cell (.y), 2=point (.x), 3=both.
-inline bool isBlanked(float3 pos, float3 halfStep, texture3d<float> tex, float mode) {
+__attribute__((always_inline)) inline bool isBlanked(float3 pos, float3 halfStep, texture3d<float> tex, float mode) {
   const float4 bCur = tex.sample(sNearest, pos, level(0));
   const float4 bXP = tex.sample(sNearest, pos + float3(halfStep.x, 0.0, 0.0), level(0));
   const float4 bXN = tex.sample(sNearest, pos - float3(halfStep.x, 0.0, 0.0), level(0));
@@ -5068,38 +5068,15 @@ inline half4 marchVolumeUnified(
           }
         }
 
-        if (doBlanking) {
-          float4 bCur = blankingTexture.sample(sNearest, evalPoint, level(0));
-          float4 bXP = blankingTexture.sample(sNearest, evalPoint + float3(blankHalfStep.x, 0.0, 0.0), level(0));
-          float4 bXN = blankingTexture.sample(sNearest, evalPoint - float3(blankHalfStep.x, 0.0, 0.0), level(0));
-          float4 bYP = blankingTexture.sample(sNearest, evalPoint + float3(0.0, blankHalfStep.y, 0.0), level(0));
-          float4 bYN = blankingTexture.sample(sNearest, evalPoint - float3(0.0, blankHalfStep.y, 0.0), level(0));
-          float4 bZP = blankingTexture.sample(sNearest, evalPoint + float3(0.0, 0.0, blankHalfStep.z), level(0));
-          float4 bZN = blankingTexture.sample(sNearest, evalPoint - float3(0.0, 0.0, blankHalfStep.z), level(0));
-
-          const bool anyPoint = (bCur.x > 0.0 || bXP.x > 0.0 || bXN.x > 0.0 ||
-                                 bYP.x > 0.0 || bYN.x > 0.0 || bZP.x > 0.0 ||
-                                 bZN.x > 0.0);
-          const bool anyCell  = (bCur.y > 0.0 || bXP.y > 0.0 || bXN.y > 0.0 ||
-                                 bYP.y > 0.0 || bYN.y > 0.0 || bZP.y > 0.0 ||
-                                 bZN.y > 0.0);
-
-          bool blanked = false;
-          if (volumeUniforms.blankingMode == 1.0) {
-            blanked = anyCell;
-          } else if (volumeUniforms.blankingMode == 2.0) {
-            blanked = anyPoint;
-          } else {
-            blanked = (anyCell || anyPoint);
-          }
-          if (blanked) {
-            currentPoint += stepVec;
-            currentT += p.stepSize;
-            texLocalPos += texStep;
-            evalPoint += evalStep;
-            prefetchValid = false;
-            continue;
-          }
+        if (doBlanking &&
+            isBlanked(evalPoint, blankHalfStep, blankingTexture,
+                volumeUniforms.blankingMode)) {
+          currentPoint += stepVec;
+          currentT += p.stepSize;
+          texLocalPos += texStep;
+          evalPoint += evalStep;
+          prefetchValid = false;
+          continue;
         }
 
         SampleResult sample = resolveSample(sampleFrame, volumeUniforms, b,
@@ -6450,36 +6427,15 @@ inline half4 marchVolumeUnified(
     // backend's g_skip logic. Component 0 = point blanking, 1 = cell blanking.
     // Each neighbor is sampled once; both flag components are read from the
     // same RG texel. blankingMode: 1 = cell, 2 = point, 3 = both.
-    if (doBlanking) {
-      float4 bCur = blankingTexture.sample(sNearest, evalPoint, level(0));
-      float4 bXP = blankingTexture.sample(sNearest, evalPoint + float3(blankHalfStep.x, 0.0, 0.0), level(0));
-      float4 bXN = blankingTexture.sample(sNearest, evalPoint - float3(blankHalfStep.x, 0.0, 0.0), level(0));
-      float4 bYP = blankingTexture.sample(sNearest, evalPoint + float3(0.0, blankHalfStep.y, 0.0), level(0));
-      float4 bYN = blankingTexture.sample(sNearest, evalPoint - float3(0.0, blankHalfStep.y, 0.0), level(0));
-      float4 bZP = blankingTexture.sample(sNearest, evalPoint + float3(0.0, 0.0, blankHalfStep.z), level(0));
-      float4 bZN = blankingTexture.sample(sNearest, evalPoint - float3(0.0, 0.0, blankHalfStep.z), level(0));
-
-      const bool anyPoint = (bCur.x > 0.0 || bXP.x > 0.0 || bXN.x > 0.0 ||
-                             bYP.x > 0.0 || bYN.x > 0.0 || bZP.x > 0.0 || bZN.x > 0.0);
-      const bool anyCell  = (bCur.y > 0.0 || bXP.y > 0.0 || bXN.y > 0.0 ||
-                             bYP.y > 0.0 || bYN.y > 0.0 || bZP.y > 0.0 || bZN.y > 0.0);
-
-      bool blanked = false;
-      if (volumeUniforms.blankingMode == 1.0) {
-        blanked = anyCell;
-      } else if (volumeUniforms.blankingMode == 2.0) {
-        blanked = anyPoint;
-      } else {
-        blanked = (anyCell || anyPoint);
-      }
-      if (blanked) {
-        currentPoint += stepVec;
-        currentT += p.stepSize;
-        texLocalPos += texStep;
-        evalPoint += evalStep;
-        prefetchValid = false;
-        continue;
-      }
+    if (doBlanking &&
+        isBlanked(evalPoint, blankHalfStep, blankingTexture,
+            volumeUniforms.blankingMode)) {
+      currentPoint += stepVec;
+      currentT += p.stepSize;
+      texLocalPos += texStep;
+      evalPoint += evalStep;
+      prefetchValid = false;
+      continue;
     }
 
     half scalarNorm = saturate(half(rawScalar) * scalarScale + scalarBias);
