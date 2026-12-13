@@ -166,7 +166,7 @@ def _cases_standard() -> list[Case]:
               doc_ms=10.74, note="S29"),
         _case("dicom-y-2048-sd05", "DICOMVolume", "0.5", 2048,
               env={"VTK_METAL_TEST_VOLTRANSPOSE_AXIS": "y"}, requires="dicom",
-              note="fine DICOM blocks-on"),
+              doc_ms=35.0, note="pre-Dec 094c0a95 (j0 34.9; recovered)"),
         _case("dicom-auto-1024-sd4", "DICOMVolume", "4", 1024,
               requires="dicom", doc_ms=8.83, doc_ratio=0.23,
               note="S28 auto-X"),
