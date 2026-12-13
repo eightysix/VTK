@@ -667,6 +667,7 @@ static double ComputeMaxChordMM(double s0, double s1, double s2, const float cam
   bool parallel, const float projDir[3], double sampleDistanceMM,
   double* meanChordMM = nullptr)
 {
+  (void)sampleDistanceMM; // retained for call-site compatibility
   const double diagMM = std::sqrt(s0 * s0 + s1 * s1 + s2 * s2);
   if (meanChordMM)
     *meanChordMM = diagMM;
@@ -729,11 +730,8 @@ static double ComputeMaxChordMM(double s0, double s1, double s2, const float cam
     if (getenv("VTK_METAL_TEST_MARCH_DEBUG"))
       fprintf(stderr, "  [march] pt=%d chordMM=%.2f\n", p, chordMM);
   }
-  // Clamp to the box diagonal (absolute upper bound for any chord) and to the
-  // sample distance ratio so a degenerate camera never yields a huge frame-max.
+  // Clamp to the box diagonal (absolute upper bound for any chord).
   maxChordMM = std::min(maxChordMM, diagMM);
-  if (sampleDistanceMM > 0.0)
-    maxChordMM = std::min(maxChordMM, diagMM);
   if (meanChordMM)
     *meanChordMM = (nChord > 0) ? std::min(sumChordMM / nChord, diagMM) : diagMM;
   return maxChordMM;
@@ -2400,6 +2398,7 @@ bool vtkMetalGPUVolumeRayCastMapper::EnsureShaderLibrary(void* mtlDeviceVoid)
       options.fastMathEnabled = (strcmp(fmEnv, "0") == 0) ? NO : YES;
     }
     id<MTLLibrary> library = [device newLibraryWithSource:shaderSource options:options error:&error];
+    [options release];
 
     if (!library)
     {
@@ -2642,6 +2641,8 @@ bool vtkMetalGPUVolumeRayCastMapper::EnsureSlabResources(
     if (!texA || !texB)
     {
       vtkErrorMacro("Failed to create slab ping-pong textures");
+      [texA release];
+      [texB release];
       return false;
     }
     AssignMetalObject(this->SlabTextureA, texA);
@@ -2791,6 +2792,9 @@ bool vtkMetalGPUVolumeRayCastMapper::EnsureSegResources(
     if (!texA || !texB || !texC)
     {
       vtkErrorMacro("Failed to create segment ray-atlas textures");
+      [texA release];
+      [texB release];
+      [texC release];
       return false;
     }
     AssignMetalObject(this->SegAtlasATexture, texA);
@@ -2815,6 +2819,9 @@ bool vtkMetalGPUVolumeRayCastMapper::EnsureSegResources(
     if (!idxBuf || !cntBuf || !poolBuf)
     {
       vtkErrorMacro("Failed to create segment buffers");
+      [idxBuf release];
+      [cntBuf release];
+      [poolBuf release];
       return false;
     }
     AssignMetalObject(this->SegIndexBuffer, idxBuf);
@@ -2872,6 +2879,7 @@ bool vtkMetalGPUVolumeRayCastMapper::EnsureSegResources(
         [library newFunctionWithName:@"volume_segment_build"
                       constantValues:segFc
                                error:&segFcErr];
+      [segFc release];
       if (!segFnSpecialized)
       {
         vtkErrorMacro(<< "Segment build specialization failed: "
@@ -3116,9 +3124,12 @@ bool vtkMetalGPUVolumeRayCastMapper::CreateGlobalVolumeTexture(
       {
         // §28: staging stays in ORIGINAL layout; the compute kernel writes the
         // swapped-dims texture directly from it (no transStorage, no blit).
-        fprintf(stderr, "[TR] direct path: transposed (axis %c) dims %dx%dx%d -> %dx%dx%d (GPU kernel)\n",
-          trAxis == 2 ? 'y' : 'x', dims[0], dims[1], dims[2],
-          upDims[0], upDims[1], upDims[2]);
+        if (getenv("VTK_METAL_TEST_TR_DUMP") || getenv("VTK_METAL_TEST_TR_BENCH"))
+        {
+          fprintf(stderr, "[TR] direct path: transposed (axis %c) dims %dx%dx%d -> %dx%dx%d (GPU kernel)\n",
+            trAxis == 2 ? 'y' : 'x', dims[0], dims[1], dims[2],
+            upDims[0], upDims[1], upDims[2]);
+        }
       }
       else
       {
@@ -4630,9 +4641,12 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateVolumeTexture(
           {
             // §28: staging stays in ORIGINAL layout; the compute kernel writes
             // the swapped-dims texture directly from it.
-            fprintf(stderr, "[TR] UpdateVolumeTexture: transposed (axis %c) dims %dx%dx%d -> %dx%dx%d (GPU kernel)\n",
-              trAxis == 2 ? 'y' : 'x', dims[0], dims[1], dims[2],
-              upDims[0], upDims[1], upDims[2]);
+            if (getenv("VTK_METAL_TEST_TR_DUMP") || getenv("VTK_METAL_TEST_TR_BENCH"))
+            {
+              fprintf(stderr, "[TR] UpdateVolumeTexture: transposed (axis %c) dims %dx%dx%d -> %dx%dx%d (GPU kernel)\n",
+                trAxis == 2 ? 'y' : 'x', dims[0], dims[1], dims[2],
+                upDims[0], upDims[1], upDims[2]);
+            }
           }
           else
           {
@@ -4844,6 +4858,7 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateVolumeTexture(
         if (!tex)
         {
           vtkErrorMacro("Failed to create 3D volume texture");
+          [stagingBuf release];
           return false;
         }
         AssignMetalObject(this->VolumeTexture, tex);
@@ -6991,7 +7006,6 @@ bool vtkMetalGPUVolumeRayCastMapper::ComputeMinMaxGPU(
             static_cast<NSUInteger>(bd[2]))
           mipmapLevel:0 slice:0];
       long violations = 0;
-      int bsZ = VolumeMinMaxBlockSize(this->SampleDistance);
       for (int bz = 0; bz < bd[2]; ++bz)
         for (int by = 0; by < bd[1]; ++by)
           for (int bx = 0; bx < bd[0]; ++bx)
@@ -7763,11 +7777,17 @@ bool vtkMetalGPUVolumeRayCastMapper::SetupBuffers(
         {
           setenv("VTK_METAL_TEST_DUMP_VERT_DONE", "1", 1);
           FILE* f = fopen("/tmp/app_verts.bin", "wb");
-          fwrite(vertices.data(), 1, vertices.size() * sizeof(float), f);
-          fclose(f);
+          if (f)
+          {
+            fwrite(vertices.data(), 1, vertices.size() * sizeof(float), f);
+            fclose(f);
+          }
           f = fopen("/tmp/app_idxs.bin", "wb");
-          fwrite(indices.data(), 1, indices.size() * sizeof(unsigned int), f);
-          fclose(f);
+          if (f)
+          {
+            fwrite(indices.data(), 1, indices.size() * sizeof(unsigned int), f);
+            fclose(f);
+          }
           fprintf(stderr, "dumped %zu verts %zu idxs\n", vertices.size(), indices.size());
         }
 
@@ -8461,8 +8481,11 @@ void* vtkMetalGPUVolumeRayCastMapper::GetOrCreateVolumePipeline(
         renderToTexture, slabMode,
         (marchVariant >= 6 && blendMode == 0 && !cropping && !mask && !blanking &&
          !rectilinear && !transfer2D && !independentComp && !dependentRGBA && !dependentLA));
-    fprintf(stderr, "[march] fc_doExit=%d fc_volRg8=%d fc_volTransposed=%d\n",
-      marchDoExit ? 1 : 0, volRg8 ? 1 : 0, volTransposed ? 1 : 0);
+    if (getenv("VTK_METAL_TEST_MARCH_DEBUG"))
+    {
+      fprintf(stderr, "[march] fc_doExit=%d fc_volRg8=%d fc_volTransposed=%d\n",
+        marchDoExit ? 1 : 0, volRg8 ? 1 : 0, volTransposed ? 1 : 0);
+    }
 
     fragFunc = [library newFunctionWithName:fragName
                              constantValues:constants
@@ -8956,10 +8979,11 @@ void vtkMetalGPUVolumeRayCastMapper::DrawBlocksFullscreen(
   // (ONE, ONE_MINUS_SRC_ALPHA) accumulation of per-slab partial composites is
   // exact only because front-to-back premultiplied `over` is associative. The
   // count is resolved per frame (adaptive to the view alignment).
+  const int resolvedSlabs = ResolveNumSlabs(uniforms->CameraVolumePos);
   const int numSlabs =
     (useDirectPipeline && this->GetBlendMode() == vtkVolumeMapper::COMPOSITE_BLEND &&
-     ResolveNumSlabs(uniforms->CameraVolumePos) > 1)
-      ? ResolveNumSlabs(uniforms->CameraVolumePos)
+     resolvedSlabs > 1)
+      ? resolvedSlabs
       : 1;
   if (numSlabs > 1)
   {
@@ -10264,16 +10288,25 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
   if (getenv("VTK_METAL_TEST_DUMP_UNIFORMS"))
   {
     FILE* f = fopen("/tmp/app_uniforms.bin", "wb");
-    fwrite(&uniforms, 1, sizeof(uniforms), f);
-    fclose(f);
+    if (f)
+    {
+      fwrite(&uniforms, 1, sizeof(uniforms), f);
+      fclose(f);
+    }
     PerBlockData pbdTmp = {};
     BuildPerBlockData(pbdTmp, &uniforms);
     f = fopen("/tmp/app_pbd.bin", "wb");
-    fwrite(&pbdTmp, 1, sizeof(pbdTmp), f);
-    fclose(f);
+    if (f)
+    {
+      fwrite(&pbdTmp, 1, sizeof(pbdTmp), f);
+      fclose(f);
+    }
     f = fopen("/tmp/app_light.bin", "wb");
-    fwrite(&lightUniforms, 1, sizeof(lightUniforms), f);
-    fclose(f);
+    if (f)
+    {
+      fwrite(&lightUniforms, 1, sizeof(lightUniforms), f);
+      fclose(f);
+    }
   }
 
   if (getenv("VTK_METAL_TEST_DUMP_UNIFORMS"))
