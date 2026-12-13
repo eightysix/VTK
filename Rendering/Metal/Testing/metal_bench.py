@@ -138,15 +138,15 @@ def _case(
 def _cases_quick() -> list[Case]:
     return [
         _case("nifti-1024-sd4", "NIFTIVolume", "4", 1024, requires="nifti",
-              doc_ms=6.93, doc_ratio=0.80, note="handoff Sep5"),
+              doc_ms=8.0, doc_ratio=0.80, note="post-cull (094 ref 8.9)"),
         _case("nifti-1024-sd05", "NIFTIVolume", "0.5", 1024, requires="nifti",
               doc_ms=16.40, doc_ratio=0.90, note="handoff Sep5 (post-cull)"),
         _case("dicom-y-1024-sd4", "DICOMVolume", "4", 1024,
               env={"VTK_METAL_TEST_VOLTRANSPOSE_AXIS": "y"}, requires="dicom",
-              doc_ms=5.90, doc_ratio=0.14, note="handoff/S31 (ms pre-cull)"),
+              doc_ms=6.1, doc_ratio=0.14, note="post-cull (094 ref 6.1)"),
         _case("dicom-y-1024-sd05", "DICOMVolume", "0.5", 1024,
               env={"VTK_METAL_TEST_VOLTRANSPOSE_AXIS": "y"}, requires="dicom",
-              doc_ms=39.8, note="S26.4 blocks-on (14ms row was SD4 dup)"),
+              doc_ms=14.3, note="post-cull (094 ref 14.2; 39.8 was a mislabeled row)"),
         _case("vrc-1024-sd4", "VolumeRayCast", "4", 1024,
               doc_ratio=0.45, note="S34; fixed-cost, ratio noisy"),
         _case("vrc-1024-sd05", "VolumeRayCast", "0.5", 1024,
@@ -171,7 +171,7 @@ def _cases_standard() -> list[Case]:
               requires="dicom", doc_ms=8.83, doc_ratio=0.23,
               note="S28 auto-X"),
         _case("dicom-auto-1024-sd05", "DICOMVolume", "0.5", 1024,
-              requires="dicom", note="S28 auto-X; fine ref stale"),
+              requires="dicom", doc_ms=15.8, note="post-cull auto-X (094 ref 15.8)"),
     ]
     return out
 
