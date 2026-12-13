@@ -23,6 +23,7 @@
 #include "vtkRenderWindow.h"
 #include "vtkInformation.h"
 #include "vtkExecutive.h"
+#include "vtkDemandDrivenPipeline.h"
 #include "vtkFloatArray.h"
 #include "vtkDoubleArray.h"
 #include "vtkUnsignedCharArray.h"
@@ -918,6 +919,13 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
   // directional/camera, 2 point, 3 spot), baked like the count so the
   // single-light surface pipelines fold the per-fragment type dispatch.
   int SurfaceLightType = 1;
+  // Cache key for the per-renderer light uniforms. Lighting is a property of
+  // the renderer (active camera + light collection), so every actor rendered
+  // by that renderer shares the same uniforms; recompute only when one of
+  // those inputs changes instead of once per actor per frame.
+  vtkRenderer* LightCacheRenderer = nullptr;
+  vtkCamera* LightCacheCamera = nullptr;
+  vtkMTimeType LightCacheMTime = 0;
   // TriangleSurfacePipelines is keyed by the effective shader library pointer
   // (full width) plus (feature mask | light count | light type), so actors with
   // different custom shaders (different vtkShaderProperty replacements) get
@@ -1589,6 +1597,9 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
     vtkMetalMRC::ReleaseAndNil(SceneUniformBuffer);
     vtkMetalMRC::ReleaseAndNil(MaterialUniformBuffer);
     vtkMetalMRC::ReleaseAndNil(LightUniformBuffer);
+    LightCacheRenderer = nullptr;
+    LightCacheCamera = nullptr;
+    LightCacheMTime = 0;
     vtkMetalMRC::ReleaseAndNil(CoincidentOffsetBuffer);
     vtkMetalMRC::ReleaseAndNil(EdgeUniformBuffer);
     vtkMetalMRC::ReleaseAndNil(VertexColorBuffer);
@@ -1726,6 +1737,81 @@ void vtkMetalPolyDataMapper::SetVBOShiftScaleMethod(int method)
   }
   this->ShiftScaleMethod = method;
   this->Modified();
+}
+
+//------------------------------------------------------------------------------
+// vtkPolyDataMapper::GetBounds() runs UpdateInformation() + UpdatePiece() on
+// every call, and the culler calls it for every actor every frame. That
+// pipeline traversal dominates CPU time on draw-call-bound scenes. Cache the
+// bounds and skip the update when the input data object, the upstream pipeline
+// MTime, and the piece/ghost request are all unchanged since the last compute.
+double* vtkMetalPolyDataMapper::GetBounds()
+{
+  vtkAlgorithm* alg = this->GetInputAlgorithm();
+  vtkDemandDrivenPipeline* exec =
+    vtkDemandDrivenPipeline::SafeDownCast(this->GetExecutive());
+  // No pipeline (e.g. SetInputData), static mapper, or non-demand-driven
+  // executive: defer to the base implementation.
+  if (this->Static || !alg || !exec)
+  {
+    this->BoundsCacheValid = false;
+    return this->Superclass::GetBounds();
+  }
+
+  // Cheap metadata pass (no data execution) to bring the pipeline MTime up to
+  // date without running the expensive UpdatePiece(). A source-like producer
+  // (no input ports) has no upstream pipeline to walk, so its own MTime is the
+  // complete pipeline MTime; avoid the executive's recursive
+  // ComputePipelineMTime traversal on this hot culling path.
+  const bool sourceLike = (alg->GetNumberOfInputPorts() == 0);
+  vtkMTimeType pipelineMTime;
+  if (sourceLike)
+  {
+    pipelineMTime = alg->GetMTime();
+  }
+  else
+  {
+    exec->UpdatePipelineMTime();
+    pipelineMTime = exec->GetPipelineMTime();
+  }
+
+  vtkPolyData* input = this->GetInput();
+  const vtkMTimeType inputMTime = input ? input->GetMTime() : 0;
+  const int piece = this->NumberOfSubPieces * this->Piece;
+  const int numPieces = this->NumberOfSubPieces * this->NumberOfPieces;
+
+  if (this->BoundsCacheValid && input == this->BoundsCacheInput &&
+      inputMTime == this->BoundsCacheInputMTime &&
+      pipelineMTime == this->BoundsCachePipelineMTime &&
+      piece == this->BoundsCachePiece && numPieces == this->BoundsCacheNumPieces &&
+      this->GhostLevel == this->BoundsCacheGhostLevel)
+  {
+    return this->Bounds;
+  }
+
+  double* bounds = this->Superclass::GetBounds();
+
+  // Re-read after the update: UpdatePiece() may execute the pipeline and bump
+  // the pipeline MTime / replace the input data object.
+  input = this->GetInput();
+  vtkMTimeType postPipelineMTime;
+  if (sourceLike)
+  {
+    postPipelineMTime = alg->GetMTime();
+  }
+  else
+  {
+    exec->UpdatePipelineMTime();
+    postPipelineMTime = exec->GetPipelineMTime();
+  }
+  this->BoundsCacheInput = input;
+  this->BoundsCacheInputMTime = input ? input->GetMTime() : 0;
+  this->BoundsCachePipelineMTime = postPipelineMTime;
+  this->BoundsCachePiece = piece;
+  this->BoundsCacheNumPieces = numPieces;
+  this->BoundsCacheGhostLevel = this->GhostLevel;
+  this->BoundsCacheValid = true;
+  return bounds;
 }
 
 void vtkMetalPolyDataMapper::ReleaseGraphicsResources(vtkWindow* w)
@@ -9110,6 +9196,37 @@ void vtkMetalPolyDataMapper::UpdateLightUniforms(void* mtlDevice, vtkRenderer* r
 
   vtkLightCollection* lc = ren->GetLights();
   vtkLight* light;
+
+  // Cheap change detection. The light uniforms depend only on the renderer's
+  // active camera and its lights, all of which are shared by every actor the
+  // renderer draws. Skip the per-light transform math and buffer upload when
+  // none of those inputs changed since the last computation. Headlights use a
+  // hardcoded view-space direction, so the camera only matters when at least
+  // one enabled light is transformed into view space (directional/positional).
+  vtkMTimeType lightKey = lc ? lc->GetMTime() : 0;
+  bool lightCameraDependent = false;
+  if (lc)
+  {
+    lc->InitTraversal();
+    while ((light = lc->GetNextItem()))
+    {
+      lightKey = std::max(lightKey, light->GetMTime());
+      if (light->GetSwitch() && light->GetLightType() != VTK_LIGHT_TYPE_HEADLIGHT)
+      {
+        lightCameraDependent = true;
+      }
+    }
+  }
+  if (cam && lightCameraDependent)
+  {
+    lightKey = std::max(lightKey, cam->GetMTime());
+  }
+  if (this->Internals->LightUniformBuffer && this->Internals->LightCacheRenderer == ren &&
+    this->Internals->LightCacheCamera == cam && this->Internals->LightCacheMTime == lightKey)
+  {
+    return;
+  }
+
   int count = 0;
 
   lc->InitTraversal();
@@ -9229,6 +9346,9 @@ void vtkMetalPolyDataMapper::UpdateLightUniforms(void* mtlDevice, vtkRenderer* r
                  options:MTLResourceStorageModeShared];
   }
   memcpy([this->Internals->LightUniformBuffer contents], &lu, sizeof(LightUniforms));
+  this->Internals->LightCacheRenderer = ren;
+  this->Internals->LightCacheCamera = cam;
+  this->Internals->LightCacheMTime = lightKey;
 }
 
 //------------------------------------------------------------------------------

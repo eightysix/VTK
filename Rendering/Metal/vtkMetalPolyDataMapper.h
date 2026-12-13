@@ -33,6 +33,11 @@ public:
   void ReleaseGraphicsResources(vtkWindow*) override;
   MapperHashType GenerateHash(vtkPolyData* polydata) override;
 
+  // Avoid the per-frame pipeline UpdatePiece() that vtkPolyDataMapper::GetBounds
+  // performs during frustum culling when the input data, upstream pipeline
+  // MTime, and piece request are unchanged since the bounds were last computed.
+  double* GetBounds() override;
+
   // Store the VBO shift-scale method (the base class virtual setter is empty).
   // The method keys the per-frame shift/scale computation in RenderPiece; the
   // Modified() forces a geometry rebuild when the method changes.
@@ -160,6 +165,16 @@ protected:
 private:
   vtkMetalPolyDataMapper(const vtkMetalPolyDataMapper&) = delete;
   void operator=(const vtkMetalPolyDataMapper&) = delete;
+
+  // Bounds cache: bounds are recomputed only when the input data object, the
+  // upstream pipeline MTime, or the piece/ghost request changes.
+  bool BoundsCacheValid = false;
+  vtkPolyData* BoundsCacheInput = nullptr;
+  vtkMTimeType BoundsCacheInputMTime = 0;
+  vtkMTimeType BoundsCachePipelineMTime = 0;
+  int BoundsCachePiece = -1;
+  int BoundsCacheNumPieces = -1;
+  int BoundsCacheGhostLevel = -1;
 
   struct vtkMetalPolyDataMapperInternals;
   std::unique_ptr<vtkMetalPolyDataMapperInternals> Internals;
