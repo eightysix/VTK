@@ -1507,3 +1507,27 @@ Correction to the working theory: the `DICOM` scene shades OFF on both sides (`S
 
 Decision lands `§31` (flip recommended but not taken: `42-65%` sparse wins, contract holds, open item `NIFTI`-fine `+4%`) + `§33` (saturation-overshoot shade gate removed the `+4%` with margin: `NIFTI SD0.5 8.54 -> 7.95 -6.9%`, now beats `mv0` too; parity `512 NIFTI 0.000 / DICOM 0.000 / VRC 0.182` keep). No known perf cost anywhere measured; remaining caveats unchanged from `§33`: sub-threshold metal-metal pixel shifts (not byte-identity, `vs-GL` contract holds), `iOS` GPUs unmeasured, partitioned/camera-inside/selection paths share the unified march but weren't in the flip matrix. Volume suite `97/97` on both marches pre-flip (`volume_suite_handoff.md:10`); post-flip suite re-run pending.
 
+
+---
+
+## 42. Shading headroom exhausted: specular is dead, gradient is the only lever (2026-12-13)
+
+Context: after recovering the Dec `~2×` DICOM regression (`8e1fa6d768` mixed-block walk suspend) and the `~14%` latch-in-shading cost (`3efdf02ac5`,`048f80c061`), and re-saving a clean baseline (`4eeafb3662`, `dicom-y-2048-sd05 35.34ms`), the only remaining headroom is shaded `NIFTI`: `2048 SD0.5` shaded `42.5ms` vs unshaded `9.65ms` → `76%` shading (`~31ms`; `1024` shaded `13.9` vs `6.7`). Round-trip parity vs pre-Dec `094c0a9518` is `≤~4%` (noise); the earlier "`60%`" figures were mislabeled/stale refs, not regressions.
+
+### 42.1 Option 2 — specular/`pow`/lighting rewrite: REFUTED by measurement
+Forced the fast-path specular off entirely (`computePhongLightingVolumeFast` gate `vDotR > 1.0`): `43.3ms` vs `42.5ms` — **no gain** (the diff is noise). The default single-headlight path already skips the `pow` via its `vDotR > 0.5` gate (NIFTI `SpecularPower=20 ≥ 10`), so specular is not the cost. The multi-light `computeVolumeLighting` does lack that skip (`fast::pow` for any `vDotR>0`), but no bench/app scene reaches it: NIFTI/DICOM use the default renderer light → `fc_defaultLighting` → fast path (`MetalShaders.metal:4359`). Optimizing it would only help custom multi-light scenes, not these numbers. Do NOT pursue specular/pow as a bench win.
+
+### 42.2 The gradient is the lever; parity verdict splits by method
+Shading cost is dominated by the 6-tap gradient (`computeGradientFast`). Suite-run each knob as env on the unmodified binary, NIFTI `2048 SD0.5` bench:
+
+```
+method                          NIFTI 2048 ms   volume suite
+default (6-tap trilinear)            42.5         97/97
+GRAD_NEAREST (6 nearest taps)        33.2 -22%    97/97 PASS
+GRAD4 (4-tap)                        29.6 -30%    93/97  4 image-compare fails -> reject
+```
+
+`GRAD_NEAREST` is suite-green (error rises `2.93 -> 5.21` per `fc_gradNearest` notes, still under `TIGHT_VALID`) but is an accuracy trade, hence non-default. `GRAD4` is faster but fails parity, do not use. `UsePrecomputedNormals` (RGBA8, 1 fetch) remains **not a win** (`44.7` vs `42.5`), so precomputed normals are closed.
+
+### 42.3 Status / decision pending
+No durable shader change made this session for shading (experiments reverted; tree clean at `4eeafb3662`). Only remaining safe-ish win is nearest-neighbour gradient sampling (`~-22%` shaded, `~-18%` shaded NIFTI frame, suite-green) at a small accuracy cost. Decision: adopt `GRAD_NEAREST` for shaded sampling (default or per-preset) vs keep exact linear gradients. Unshaded DICOM is unaffected (gradient only touched when shading is on).
