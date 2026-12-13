@@ -931,7 +931,21 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
   // (full width) plus (feature mask | light count | light type), so actors with
   // different custom shaders (different vtkShaderProperty replacements) get
   // distinct surface pipelines without truncating the 64-bit library pointer.
-  std::map<std::pair<uintptr_t, uint64_t>, id<MTLRenderPipelineState>> TriangleSurfacePipelines;
+  // Each entry retains the library so the key address cannot be reused by a
+  // different library while the pipeline is cached (e.g. after render-window
+  // teardown), which would otherwise return a pipeline compiled from the wrong
+  // shader source.
+  struct SurfacePipelineEntry
+  {
+    id<MTLLibrary> Library = nil;
+    id<MTLRenderPipelineState> Pipeline = nil;
+    void Release()
+    {
+      vtkMetalMRC::ReleaseAndNil(this->Library);
+      vtkMetalMRC::ReleaseAndNil(this->Pipeline);
+    }
+  };
+  std::map<std::pair<uintptr_t, uint64_t>, SurfacePipelineEntry> TriangleSurfacePipelines;
 
   // Custom shader support: the shader library the specialized surface
   // pipelines are compiled from. Equals the shared library when the current
@@ -1594,7 +1608,7 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
     vtkMetalMRC::ReleaseAndNil(LineOITPipeline);
     for (auto& entry : TriangleSurfacePipelines)
     {
-      [entry.second release];
+      entry.second.Release();
     }
     TriangleSurfacePipelines.clear();
     vtkMetalMRC::ReleaseAndNil(PointPipeline);
@@ -2519,7 +2533,7 @@ void vtkMetalPolyDataMapper::RebuildRenderBundle(
         reinterpret_cast<uintptr_t>(this->Internals->EffectiveShaderLibrary), drawKey);
       auto it = this->Internals->TriangleSurfacePipelines.find(pipelineKey);
       id<MTLRenderPipelineState> triPipeline =
-        (it != this->Internals->TriangleSurfacePipelines.end()) ? it->second : nil;
+        (it != this->Internals->TriangleSurfacePipelines.end()) ? it->second.Pipeline : nil;
       if (!triPipeline)
       {
         triPipeline = this->Internals->TrianglePipeline;
@@ -4956,7 +4970,7 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
     vtkMetalMRC::ReleaseAndNil(this->Internals->TrianglePipeline);
     for (auto& entry : this->Internals->TriangleSurfacePipelines)
     {
-      [entry.second release];
+      entry.second.Release();
     }
     this->Internals->TriangleSurfacePipelines.clear();
     vtkMetalMRC::ReleaseAndNil(this->Internals->TriangleInitPeelPipeline);
@@ -8151,7 +8165,9 @@ void vtkMetalPolyDataMapper::EnsurePipelineStates(void* mtlDevice, vtkActor* act
       }
       else
       {
-        this->Internals->TriangleSurfacePipelines[key] = pipeline;
+        auto& entry = this->Internals->TriangleSurfacePipelines[key];
+        vtkMetalMRC::AssignRetained(entry.Library, surfaceLibrary);
+        vtkMetalMRC::AssignConsumed(entry.Pipeline, pipeline);
       }
       [specDesc release];
       [vFunc release];

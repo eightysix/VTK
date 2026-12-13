@@ -331,7 +331,7 @@ The second-pass critique correctly caught the `VTK_POINTS` false positive and th
 | --- | --- | --- |
 | Phase 0 | P0-1 … P0-5 | Applied & verified (module 16/16, core 175/175, volume 97/97) |
 | Phase 1 | P1-1 … P1-11 | Applied except P1-6 (verified same suites) |
-| Phase 2 | P2-1 … P2-7 | Applied: P2-1, P2-3, P2-4, P2-5, P2-7 (clip-plane/VBO; `NEAR_PLANE` kept as GL parity). P2-2 partial (per-(renderer,actor) eviction done; pipeline eviction pending). P2-6 accepted latent (fallback never bound; see below). |
+| Phase 2 | P2-1 … P2-7 | Applied: P2-1, P2-2, P2-3, P2-4, P2-5, P2-7 (clip-plane/VBO; `NEAR_PLANE` kept as GL parity). P2-6 accepted latent (fallback never bound; see below). |
 | Phase 3 | P3 hygiene | Partial: duplicate include, MTime types, `new[]`→`vector`, strict-aliasing cast applied; rest pending |
 
 **Phase 0 changes applied:**
@@ -356,7 +356,7 @@ The second-pass critique correctly caught the `VTK_POINTS` false positive and th
 
 **Phase 2/3 changes applied:** full-width shader-library pipeline key (P2-2 key truncation), hoisted `normals.reserve` (P2-4), nil-guarded `uniformSlotOf` inserts (P2-5), removed duplicate `<unordered_map>` include, `vtkMTimeType` MTime fields, `std::vector` texture staging (P3), and replaced the strict-aliasing `reinterpret_cast<int*>` clip-plane write with `memcpy` (P3).
 
-**P2-2 (partial):** the per-(renderer,actor) uniform cache now stores `vtkWeakPointer` identities. On access it verifies them against the requested objects, so a destroyed actor/renderer whose address is reused by a new object no longer inherits the previous owner's packed buffers or `ModelMTime`/`NormalMTime` hit; dead entries are pruned when a new key is inserted. Remaining: evict `TriangleSurfacePipelines` compiled from destroyed custom-shader libraries (needs library-lifetime tracking).
+**P2-2 (applied):** the per-(renderer,actor) uniform cache now stores `vtkWeakPointer` identities. On access it verifies them against the requested objects, so a destroyed actor/renderer whose address is reused by a new object no longer inherits the previous owner's packed buffers or `ModelMTime`/`NormalMTime` hit; dead entries are pruned when a new key is inserted. Each `TriangleSurfacePipelines` entry now also retains its shader library and releases it with the pipeline, so a freed library's address cannot be reused by a different library while a cached pipeline still references it (the render window owns/caches the libraries, but they are freed at window teardown).
 
 **P2-3 (applied):** the GPU polyline→line extraction is now only run when the surface was actually tessellated on the GPU (`HasTriangles`). Otherwise its result was immediately discarded (`gpuTessUsed = HasTriangles` = false) and the CPU line builder overwrote the same buffers, so the pass was pure waste plus an extra commit/wait. The single tessellation commit/wait is also skipped when nothing was encoded (lines-only input with point normals previously committed and waited on an empty command buffer). Polydata matrix and volume gate pass.
 
