@@ -633,6 +633,9 @@ private:
 
   // Helper methods
   bool UpdateVolumeTexture(void* mtlDevice, void* mtlQueue, vtkVolume* vol);
+  // Warm common PSO permutations after the per-frame key state is final
+  // (min-max summaries, depth/camera key, segment/slab resources).
+  void PreWarmVolumePipelines(void* mtlDevice);
   // Upload the cell/point ghost-array blanking flags into a cell-centered 3D
   // texture. Returns true on success (or when no blanking is present).
   bool UpdateBlankingTexture(void* mtlDevice, void* mtlQueue, vtkImageData* input);

@@ -1768,11 +1768,18 @@ static void EncodeNormalCompute(
 
   MTLSize gridSize = MTLSizeMake(dims[0], dims[1], dims[2]);
 
-  NSUInteger tgwMax = 16;
+  // Clamp against the pipeline's actual threadgroup limit rather than assuming
+  // the 1024-thread Apple default.
+  const NSUInteger maxThreads = [pipeline maxTotalThreadsPerThreadgroup];
+  NSUInteger tgwMax = std::min<NSUInteger>(16, std::max<NSUInteger>(1, maxThreads));
   NSUInteger tgwX = std::min(tgwMax, static_cast<NSUInteger>(dims[0]));
   NSUInteger tgwY = std::min(tgwMax, static_cast<NSUInteger>(dims[1]));
+  if (tgwX > 0 && tgwY > 0 && tgwX * tgwY > maxThreads)
+  {
+    tgwY = std::max<NSUInteger>(1, maxThreads / tgwX);
+  }
   NSUInteger tgwZ = std::min(
-    static_cast<NSUInteger>(1024) / (tgwX * tgwY),
+    std::max<NSUInteger>(1, maxThreads / (tgwX * tgwY)),
     static_cast<NSUInteger>(dims[2]));
 
   MTLSize threadgroupSize = MTLSizeMake(tgwX, tgwY, tgwZ);
@@ -2937,6 +2944,14 @@ bool vtkMetalGPUVolumeRayCastMapper::CreateGlobalVolumeTexture(
     return false;
   }
 
+  // All upload/conversion paths need a contiguous AOS buffer; SOA/implicit
+  // arrays can return null from GetVoidPointer. Fail gracefully.
+  if (!scalars || !scalars->GetVoidPointer(0))
+  {
+    vtkErrorMacro("Volume scalars are not available as a contiguous buffer");
+    return false;
+  }
+
   int dataType = scalars->GetDataType();
   int numComponents = scalars->GetNumberOfComponents();
   // Bound the conversion by the volume's voxel count: the staging buffer below
@@ -3040,7 +3055,10 @@ bool vtkMetalGPUVolumeRayCastMapper::CreateGlobalVolumeTexture(
       [enc setBytes:&vu length:sizeof(vu) atIndex:1];
 
       MTLSize grid = MTLSizeMake(dims[0], dims[1], dims[2]);
-      MTLSize tg = MTLSizeMake(8, 8, 8);
+      const NSUInteger mtt = [pipeline maxTotalThreadsPerThreadgroup];
+      MTLSize tg = mtt >= 512 ? MTLSizeMake(8, 8, 8)
+                              : (mtt >= 64 ? MTLSizeMake(4, 4, 4)
+                                           : MTLSizeMake(1, 1, 1));
       [enc dispatchThreads:grid threadsPerThreadgroup:tg];
       [enc endEncoding];
       [cmdBuf commit];
@@ -4337,6 +4355,14 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateVolumeTexture(
   {
     return false;
   }
+  // The reload/upload paths below require a contiguous AOS buffer; SOA/implicit
+  // arrays can return null from GetVoidPointer. Fail gracefully instead of
+  // dereferencing it during conversion or memcpy.
+  if (!scalars->GetVoidPointer(0))
+  {
+    vtkErrorMacro("Volume scalars are not available as a contiguous buffer");
+    return false;
+  }
 
   bool doReload = (this->VolumeTexture == nullptr);
   doReload |= (input->GetMTime() > this->VolumeUploadTime.GetMTime());
@@ -4559,7 +4585,10 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateVolumeTexture(
           [enc setBytes:&vu length:sizeof(vu) atIndex:1];
 
           MTLSize grid = MTLSizeMake(dims[0], dims[1], dims[2]);
-          MTLSize tg = MTLSizeMake(8, 8, 8);
+          const NSUInteger mtt = [pipeline maxTotalThreadsPerThreadgroup];
+          MTLSize tg = mtt >= 512 ? MTLSizeMake(8, 8, 8)
+                                  : (mtt >= 64 ? MTLSizeMake(4, 4, 4)
+                                               : MTLSizeMake(1, 1, 1));
           [enc dispatchThreads:grid threadsPerThreadgroup:tg];
           [enc endEncoding];
           [cmdBuf commit];
@@ -5041,60 +5070,71 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateVolumeTexture(
     return false;
   }
 
-  // Phase 1C: Pre-warm common pipeline permutations to avoid first-use hitches.
-  // PSO compilation takes 50-200ms on Apple Silicon; warming them up here on the
-  // render thread (synchronous) ensures subsequent toggles are frame-rate smooth.
-  if (!this->PipelinesPreWarmed)
-  {
-    static const uint32_t kPreWarmMasks[] = {
-      0,
-      VolumeFeature_Shading,
-      VolumeFeature_Shading | VolumeFeature_GradientOpacity,
-      VolumeFeature_Shading | VolumeFeature_MinMax,
-      VolumeFeature_Shading | VolumeFeature_GradientOpacity | VolumeFeature_MinMax,
-      VolumeFeature_Shading | VolumeFeature_Mask,
-      VolumeFeature_Shading | VolumeFeature_Mask | VolumeFeature_MinMax,
-      VolumeFeature_Shading | VolumeFeature_NormalTexture,
-      VolumeFeature_Shading | VolumeFeature_NormalTexture | VolumeFeature_MinMax,
-      VolumeFeature_Shading | VolumeFeature_ComputeNormalFromOpacity,
-    };
-
-    struct PreWarmSpec {
-      uint32_t type;
-      uint32_t colorFormat;
-      uint32_t depthFormat;
-      uint32_t samples;
-    };
-
-    int sampleCount = this->CurrentSampleCount > 0 ? this->CurrentSampleCount : 1;
-    uint32_t sc = static_cast<uint32_t>(sampleCount);
-    PreWarmSpec specs[] = {
-      { static_cast<uint32_t>(VolumePipelineType::DirectScreen),
-        MTLPixelFormatBGRA8Unorm, MTLPixelFormatDepth32Float, sc },
-      { static_cast<uint32_t>(VolumePipelineType::OffscreenLayer),
-        MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid, 1 },
-      { static_cast<uint32_t>(VolumePipelineType::FullscreenDirect),
-        MTLPixelFormatBGRA8Unorm, MTLPixelFormatDepth32Float, sc },
-      { static_cast<uint32_t>(VolumePipelineType::FullscreenOffscreen),
-        MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid, 1 },
-      { static_cast<uint32_t>(VolumePipelineType::GridTraversalDirect),
-        MTLPixelFormatBGRA8Unorm, MTLPixelFormatDepth32Float, sc },
-      { static_cast<uint32_t>(VolumePipelineType::GridTraversalOffscreen),
-        MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid, 1 },
-    };
-
-    for (auto& spec : specs)
-    {
-      for (uint32_t mask : kPreWarmMasks)
-      {
-        this->GetOrCreateVolumePipeline(mtlDeviceVoid,
-          spec.type, spec.colorFormat, spec.depthFormat, spec.samples, mask);
-      }
-    }
-    this->PipelinesPreWarmed = true;
-  }
+  // Phase 1C: Pipeline pre-warm is deferred to GPURender, after the per-frame
+  // key state (min-max summary textures, depth/camera key, segment/slab
+  // resources) is final — see PreWarmVolumePipelines.
 
   return true;
+}
+
+//------------------------------------------------------------------------------
+void vtkMetalGPUVolumeRayCastMapper::PreWarmVolumePipelines(void* mtlDeviceVoid)
+{
+  if (this->PipelinesPreWarmed)
+  {
+    return;
+  }
+
+  // PSO compilation takes 50-200ms on Apple Silicon; warming common
+  // permutations once the frame's key state is fixed ensures later toggles are
+  // frame-rate smooth without populating the cache with stale key bits.
+  static const uint32_t kPreWarmMasks[] = {
+    0,
+    VolumeFeature_Shading,
+    VolumeFeature_Shading | VolumeFeature_GradientOpacity,
+    VolumeFeature_Shading | VolumeFeature_MinMax,
+    VolumeFeature_Shading | VolumeFeature_GradientOpacity | VolumeFeature_MinMax,
+    VolumeFeature_Shading | VolumeFeature_Mask,
+    VolumeFeature_Shading | VolumeFeature_Mask | VolumeFeature_MinMax,
+    VolumeFeature_Shading | VolumeFeature_NormalTexture,
+    VolumeFeature_Shading | VolumeFeature_NormalTexture | VolumeFeature_MinMax,
+    VolumeFeature_Shading | VolumeFeature_ComputeNormalFromOpacity,
+  };
+
+  struct PreWarmSpec
+  {
+    uint32_t type;
+    uint32_t colorFormat;
+    uint32_t depthFormat;
+    uint32_t samples;
+  };
+
+  int sampleCount = this->CurrentSampleCount > 0 ? this->CurrentSampleCount : 1;
+  uint32_t sc = static_cast<uint32_t>(sampleCount);
+  PreWarmSpec specs[] = {
+    { static_cast<uint32_t>(VolumePipelineType::DirectScreen),
+      MTLPixelFormatBGRA8Unorm, MTLPixelFormatDepth32Float, sc },
+    { static_cast<uint32_t>(VolumePipelineType::OffscreenLayer),
+      MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid, 1 },
+    { static_cast<uint32_t>(VolumePipelineType::FullscreenDirect),
+      MTLPixelFormatBGRA8Unorm, MTLPixelFormatDepth32Float, sc },
+    { static_cast<uint32_t>(VolumePipelineType::FullscreenOffscreen),
+      MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid, 1 },
+    { static_cast<uint32_t>(VolumePipelineType::GridTraversalDirect),
+      MTLPixelFormatBGRA8Unorm, MTLPixelFormatDepth32Float, sc },
+    { static_cast<uint32_t>(VolumePipelineType::GridTraversalOffscreen),
+      MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid, 1 },
+  };
+
+  for (auto& spec : specs)
+  {
+    for (uint32_t mask : kPreWarmMasks)
+    {
+      this->GetOrCreateVolumePipeline(mtlDeviceVoid,
+        spec.type, spec.colorFormat, spec.depthFormat, spec.samples, mask);
+    }
+  }
+  this->PipelinesPreWarmed = true;
 }
 
 //------------------------------------------------------------------------------
@@ -5711,6 +5751,11 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateTransfer2DTexture(
       id<MTLDevice> device = (__bridge id<MTLDevice>)mtlDeviceVoid;
 
       std::vector<uint16_t> tf2DData(static_cast<size_t>(w) * h * 4);
+      if (!scalars->GetVoidPointer(0))
+      {
+        vtkErrorMacro("2D transfer function scalars are not contiguous");
+        return false;
+      }
       // Convert to half-float RGBA. ConvertVolumeData writes component c
       // (c < numComp) from the source; RGBA sources map 1:1 to the 4 outputs.
       // Pass the real source component count so >=5-component arrays are read
@@ -5834,6 +5879,11 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateTransfer2DYAxisTexture(
 
       size_t nBytes = static_cast<size_t>(voxelCount) * (useHalf ? 2 : 4);
       std::vector<uint8_t> yData(nBytes, 0);
+      if (!arr->GetVoidPointer(0))
+      {
+        vtkErrorMacro("2D TF Y-axis scalars are not contiguous");
+        return false;
+      }
       ConvertVolumeData(arr->GetVoidPointer(0), dataType, srcComponents,
         numTuples, yData.data(), useHalf, 1, arr);
 
@@ -5937,6 +5987,11 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateMaskTexture(
         bytesPerPixel = 1;
         byteData.resize(voxelCount);
         const unsigned char* src = static_cast<const unsigned char*>(arr->GetVoidPointer(0));
+        if (!src)
+        {
+          vtkErrorMacro("Mask scalars are not available as a contiguous buffer");
+          return false;
+        }
         if (numComponents == 1)
         {
           std::memcpy(byteData.data(), src, numTuples);
@@ -5956,6 +6011,11 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateMaskTexture(
         bytesPerPixel = 2;
         shortData.resize(voxelCount);
         const unsigned short* src = static_cast<const unsigned short*>(arr->GetVoidPointer(0));
+        if (!src)
+        {
+          vtkErrorMacro("Mask scalars are not available as a contiguous buffer");
+          return false;
+        }
         if (numComponents == 1)
         {
           std::memcpy(shortData.data(), src, numTuples * sizeof(uint16_t));
@@ -5978,6 +6038,11 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateMaskTexture(
         if (dataType == VTK_FLOAT)
         {
           const float* src = static_cast<const float*>(arr->GetVoidPointer(0));
+          if (!src)
+          {
+            vtkErrorMacro("Mask scalars are not available as a contiguous buffer");
+            return false;
+          }
           if (numComponents == 1)
           {
             std::memcpy(floatData.data(), src, numTuples * sizeof(float));
@@ -7119,6 +7184,11 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateMinMaxTexture(
     input->GetIncrements(inc);
 
     const void* dataPtr = scalars->GetVoidPointer(0);
+    if (!dataPtr)
+    {
+      vtkErrorMacro("Min-max scalars are not available as a contiguous buffer");
+      return false;
+    }
 
     // Precompute the 256-entry opacity lookup table ONCE.
     // IsBlockEmpty rebuilds this per macrocell (~1.4M times for a CT volume);
@@ -11025,6 +11095,10 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
       }
     }
   }
+
+  // Warm common PSO permutations now that this frame's key state (min-max
+  // summaries, depth/camera key, segment/slab resources) is final.
+  this->PreWarmVolumePipelines((__bridge void*)device);
 
   // Signal the semaphore when the GPU finishes this frame's command buffer.
   // Retain the semaphore under MRC to prevent use-after-free if the mapper
