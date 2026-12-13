@@ -44,6 +44,7 @@
 #include "vtkPoints.h"
 #include "vtkDataArray.h"
 #include "vtkSmartPointer.h"
+#include "vtkWeakPointer.h"
 
 #import <Metal/Metal.h>
 
@@ -1290,6 +1291,13 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
   // update per stage) instead of twelve individual set*Buffer calls.
   struct PerRendererActorUniforms
   {
+    // Weak identities for the (renderer, actor) pair this entry belongs to.
+    // The map key is the raw pair, but a destroyed actor/renderer can be
+    // replaced by a new object at the same address; comparing the weak
+    // pointers detects that so the entry's buffers/caches are not reused for an
+    // unrelated object.
+    vtkWeakPointer<vtkRenderer> Renderer;
+    vtkWeakPointer<vtkActor> Actor;
     // Multi-buffered packed uniform regions. The renderer commits command
     // buffers without waiting for GPU completion and the compositor keeps a few
     // drawables in flight, so rewriting a single StorageModeShared buffer each
@@ -1379,6 +1387,17 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
       this->Buffer = nil;
       vtkMetalMRC::ReleaseAndNil(this->FrameCommandBuffer);
     }
+
+    // Drop all GPU state and cached matrices; used when the entry's raw key is
+    // reused by a different (renderer, actor) object.
+    void Reset()
+    {
+      this->Release();
+      this->ModelMTime = 0;
+      this->NormalMTime = 0;
+      this->Renderer = nullptr;
+      this->Actor = nullptr;
+    }
   };
 
   std::map<std::pair<vtkRenderer*, vtkActor*>, PerRendererActorUniforms>
@@ -1431,7 +1450,28 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
     {
       return nullptr;
     }
-    return &this->RendererActorUniforms[std::make_pair(ren, act)];
+    const auto key = std::make_pair(ren, act);
+    auto it = this->RendererActorUniforms.find(key);
+    if (it != this->RendererActorUniforms.end())
+    {
+      // Pointer reuse guard: if this key now refers to different objects, drop
+      // the previous owner's GPU buffers/caches before reusing the entry.
+      if (it->second.Renderer.GetPointer() != ren || it->second.Actor.GetPointer() != act)
+      {
+        it->second.Reset();
+        it->second.Renderer = ren;
+        it->second.Actor = act;
+      }
+      return &it->second;
+    }
+    // New (renderer, actor) pair: reclaim entries whose objects have been
+    // destroyed. This runs only on insertion (not per frame), so the cost is
+    // amortized over actor creation.
+    this->PruneDeadRendererActorUniforms();
+    auto& entry = this->RendererActorUniforms[key];
+    entry.Renderer = ren;
+    entry.Actor = act;
+    return &entry;
   }
 
   PerRendererActorUniforms* FindRendererActorUniforms(vtkRenderer* ren, vtkActor* act)
@@ -1441,7 +1481,32 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
       return nullptr;
     }
     auto it = this->RendererActorUniforms.find(std::make_pair(ren, act));
-    return (it != this->RendererActorUniforms.end()) ? &it->second : nullptr;
+    if (it == this->RendererActorUniforms.end())
+    {
+      return nullptr;
+    }
+    if (it->second.Renderer.GetPointer() != ren || it->second.Actor.GetPointer() != act)
+    {
+      return nullptr;
+    }
+    return &it->second;
+  }
+
+  void PruneDeadRendererActorUniforms()
+  {
+    for (auto it = this->RendererActorUniforms.begin();
+         it != this->RendererActorUniforms.end();)
+    {
+      if (!it->second.Renderer.GetPointer() || !it->second.Actor.GetPointer())
+      {
+        it->second.Release();
+        it = this->RendererActorUniforms.erase(it);
+      }
+      else
+      {
+        ++it;
+      }
+    }
   }
 
   // Bundle validity tracking — detects when the bundle needs rebuilding.
