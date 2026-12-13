@@ -589,10 +589,11 @@ Items marked **GL parity** were intentionally left matching
   the consumer follow-up below).
 - §5.1 performance/hygiene items: `constant` vs `const device` geometry
   bindings, point/line depth-output reduction, remaining per-vertex matrix
-  multiplies, normalized min-max sampling, divergent `simd_min`, debug-path
-  gating, DOEXIT dead branches, and unused vertex `clipPlanes` bindings. (The
-  duplicated DOEXIT/baseline blanking blocks now call the shared `isBlanked`
-  helper.)
+  multiplies, normalized min-max sampling, debug-path gating, DOEXIT dead
+  branches, and unused vertex `clipPlanes` bindings. (The duplicated
+  DOEXIT/baseline blanking blocks now call the shared `isBlanked` helper; the
+  `simd_min` warp skip and super-level were benchmarked and kept off, and the
+  fine-tier block size was retuned 16→8 — see "Min-Max Perf A/B" below.)
 
 ## Follow-up Session Status (2026-12-12)
 
@@ -632,6 +633,33 @@ The same-machine `run_macos_metal_bench.sh --compare` standard profile also
 passes all 12 cases with no Metal or M/GL change beyond the 10% noise gate.
 The bench exercises the default composite path, not the env-gated
 variant-8/MM_SEG/RTT/grid-traversal paths touched here.
+
+## Min-Max Perf A/B (2026-12-13)
+
+Two §5.1 items were flagged as "plausible by inspection, never benchmarked".
+Both were measured directly on the DICOM study (`IMRToraceAddome`,
+Y-transpose, Metal-only, 20 frames x 3 reps) and both are regressions, so they
+stay off by default:
+
+- `VTK_METAL_TEST_MM_WARPMIN` (warp-coherent `simd_min` block skip): SD0.5
+  1024 `31.7 -> 34.5` (+9%) at min 2, `33.5` (+6%) at 16; SD0.5 2048
+  `86.5 -> 93.8` (+8%) at 4, `95.2` (+10%) at 8. The per-sample block probe
+  costs more than the coalesced leap saves on fine sparse rays.
+- `VTK_METAL_TEST_MM_SUPER` (third occupancy level): SD0.5 1024
+  `33.6 -> 44.5` (+32%), SD0.5 2048 `90.8 -> 119.4` (+31%).
+
+The block-summary edge is not a regression — it was just mis-sized for the
+bench profile. `VTK_METAL_TEST_MM_BLOCKSIZE` A/B on the same study, SD0.5,
+showed the former fine-tier BS=16 losing to BS=8 on every view/resolution
+tried: 400x400 `11.8 -> 9.9` (-17%), 1024x1024 `31.7 -> 25.8` (-19%),
+1024x1024 az45 `22.3 -> 19.7` (-11%), 2048x2048 `86.7 -> 71.1` (-18%);
+BS=32 regressed (+26% at 1024). BS8 and BS16 produced byte-identical output
+(0 thresholded error vs GL). `VolumeMinMaxBlockSize` therefore now returns 8
+for both tiers (previously 16 fine / 8 coarse); the earlier "BS16 wins the
+fine tier" note was a 400x400 result on a different study/GPU and did not
+reproduce here. `run_macos_metal_bench.sh --compare` standard profile after
+the change: DICOM SD0.5 -21% to -24% Metal, VRC SD0.5 -26%, NIFTI flat,
+all 12 cases PASS; volume suite 97/97.
 
 ## Variant Consumer Follow-up (2026-12-12)
 

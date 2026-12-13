@@ -1411,21 +1411,22 @@ static int ComputeMacrocellDownsample(double sampleDistance, bool useGPUMinMax)
 static int VolumeMinMaxBlockSize(double sampleDistance)
 {
   // §37.18/§37.23 (VTK_METAL_TEST_MM_BLOCKSIZE): block-summary edge in fine
-  // cells, TIERED like the lattice downsample itself:
-  //   fine tier (sd < 1.5, DS=2 lattice): 16 — at half-voxel steps each ray
-  //     crosses ~2x the blocks, so halving the leap-event count wins on every
-  //     view measured (-22.9% axz / -21.3% obl vs raw; BS8 -18.8/-15.0).
-  //   coarse tier (sd >= 1.5, DS=4 lattice): 8 — larger oblique/az45 wins
-  //     outweigh BS16's axis-z relief (orbit-integrated -6.4% vs -3.6%,
-  //     §37.22 table); BS16 remains the documented axis-chord remedy here.
-  // Explicit env overrides both tiers ({4,8,16,32}; powers of two only so
-  // the shader's exact fp-reciprocal index math stays exact).
+  // cells. Re-measured on the IMRToraceAddome DICOM (Y-transpose, SD0.5,
+  // Metal): a uniform BS=8 beat the previous fine-tier BS=16 on every view
+  // and resolution tried — 400x400 -17%, 1024x1024 -19%, 2048x2048 -18%,
+  // 1024x1024 az45 -11% — with byte-identical output (0 thresholded error vs
+  // GL). The earlier "BS16 wins the fine tier" result was recorded at 400x400
+  // on a different study/GPU and does not reproduce here; BS=32 regressed
+  // (+26% at 1024). Both tiers are therefore 8. Explicit env overrides
+  // ({4,8,16,32}) remain for A/B; powers of two only so the shader's exact
+  // fp-reciprocal index math stays exact.
   if (const char* e = getenv("VTK_METAL_TEST_MM_BLOCKSIZE"))
   {
     const int v = std::atoi(e);
     if (v == 4 || v == 8 || v == 16 || v == 32) return v;
   }
-  return sampleDistance < 1.5 ? 16 : 8;
+  (void)sampleDistance;
+  return 8;
 }
 
 // Unified gate for the two-level occupancy summary. The former fine-SD-only
