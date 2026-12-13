@@ -5780,8 +5780,14 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
     }
 
     // --- Single commit + wait for all encoded dispatches ---
-    [computeCmdBuf commit];
-    [computeCmdBuf waitUntilCompleted];
+    // A lines-only input (or any input where the tessellation/edge/wireframe
+    // dispatches were not encoded) would otherwise commit and wait on an empty
+    // command buffer; skip it when nothing was encoded.
+    if (encPolygonTess || encEdgeVis || encWireframe)
+    {
+      [computeCmdBuf commit];
+      [computeCmdBuf waitUntilCompleted];
+    }
 
     if (computeCmdBuf.status == MTLCommandBufferStatusCompleted && encPolygonTess)
     {
@@ -5922,12 +5928,16 @@ void vtkMetalPolyDataMapper::BuildGeometryBuffers(void* mtlDevice, vtkPolyData* 
   }
 
   // Step 4: Build line connectivity for polyline → line segment conversion.
-  // This block runs independently of useGPUTess to ensure polyline-to-line
-  // extraction also works for small geometries or datasets without normals.
+  // Only needed when the surface was actually tessellated on the GPU: in that
+  // case the CPU surface builder below is skipped, so explicit Lines must be
+  // extracted here. Otherwise gpuTessUsed ends up false and the CPU builder
+  // below re-derives (and overwrites) the same line buffers, so running this
+  // GPU pass would be wasted work plus an extra commit/wait.
   {
     vtkCellArray* lines = polydata->GetLines();
     if (representation != VTK_POINTS &&
         !hasCellAssociatedExtraAttrs &&
+        this->Internals->HasTriangles &&
         (!gpuTessUsed || (representation == VTK_SURFACE && !this->Internals->HasLines)))
     {
       if (lines && lines->GetNumberOfCells() > 0 && cellFlag == 0)
