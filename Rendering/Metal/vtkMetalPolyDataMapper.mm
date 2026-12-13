@@ -1113,6 +1113,18 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
   double VBOScale[3] = { 1.0, 1.0, 1.0 };
   bool VBOShiftScaleEnabled = false;
 
+  // Cache key for the VBO shift/scale computation. vtkDataArray::GetRange is
+  // uncached (it rescans the point array), so the AUTO methods would otherwise
+  // rescans every point's range on every frame and every actor. The computed
+  // shift/scale only change when the point array, the shift method, or (for the
+  // camera-relative methods) the camera/actor transform changes.
+  bool VBOCacheValid = false;
+  vtkDataArray* VBOCachePoints = nullptr;
+  vtkMTimeType VBOCachePointsMTime = 0;
+  int VBOCacheMethod = -1;
+  vtkMTimeType VBOCacheCameraMTime = 0;
+  vtkMTimeType VBOCacheActorMTime = 0;
+
   // Weak reference to the owning render window (set by RenderPiece).
   // Used by Ensure* methods to access the cached shader library.
   vtkMetalRenderWindow* CachedRenderWindow = nullptr;
@@ -3929,11 +3941,36 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
     if (pointsArray)
     {
       int ssMethod = this->GetVBOShiftScaleMethod();
+      const bool cameraRelative = (ssMethod == vtkPolyDataMapper::NEAR_PLANE_SHIFT_SCALE ||
+        ssMethod == vtkPolyDataMapper::FOCAL_POINT_SHIFT_SCALE);
+      vtkCamera* vboCam = cameraRelative ? ren->GetActiveCamera() : nullptr;
+      const vtkMTimeType vboPointsMTime = pointsArray->GetMTime();
+      const vtkMTimeType vboCamMTime = vboCam ? vboCam->GetMTime() : 0;
+      const vtkMTimeType vboActMTime = cameraRelative ? (act ? act->GetMTime() : 0) : 0;
+      // vtkDataArray::GetRange is uncached, so skip the full range scan when the
+      // point array, shift method, and (for camera-relative methods) the camera
+      // and actor transforms are unchanged since the last computation.
+      const bool vboCacheHit = this->Internals->VBOCacheValid &&
+        this->Internals->VBOCachePoints == pointsArray &&
+        this->Internals->VBOCachePointsMTime == vboPointsMTime &&
+        this->Internals->VBOCacheMethod == ssMethod &&
+        this->Internals->VBOCacheCameraMTime == vboCamMTime &&
+        this->Internals->VBOCacheActorMTime == vboActMTime;
       bool enabled = false;
       double shift[3] = { 0.0, 0.0, 0.0 };
       double scale[3] = { 1.0, 1.0, 1.0 };
 
-      if (ssMethod != vtkPolyDataMapper::DISABLE_SHIFT_SCALE)
+      if (vboCacheHit)
+      {
+        enabled = this->Internals->VBOShiftScaleEnabled;
+        shift[0] = this->Internals->VBOShift[0];
+        shift[1] = this->Internals->VBOShift[1];
+        shift[2] = this->Internals->VBOShift[2];
+        scale[0] = this->Internals->VBOScale[0];
+        scale[1] = this->Internals->VBOScale[1];
+        scale[2] = this->Internals->VBOScale[2];
+      }
+      else if (ssMethod != vtkPolyDataMapper::DISABLE_SHIFT_SCALE)
       {
         if (ssMethod == vtkPolyDataMapper::AUTO_SHIFT_SCALE)
         {
@@ -4048,6 +4085,17 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
         this->Internals->VBOScale[2] = scale[2];
         vboShiftScaleChanged = true;
       }
+
+      this->Internals->VBOCacheValid = true;
+      this->Internals->VBOCachePoints = pointsArray;
+      this->Internals->VBOCachePointsMTime = vboPointsMTime;
+      this->Internals->VBOCacheMethod = ssMethod;
+      this->Internals->VBOCacheCameraMTime = vboCamMTime;
+      this->Internals->VBOCacheActorMTime = vboActMTime;
+    }
+    else
+    {
+      this->Internals->VBOCacheValid = false;
     }
 
     if (currentMTime != this->Internals->CachedInputMTime ||
