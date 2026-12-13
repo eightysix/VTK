@@ -297,3 +297,34 @@ Status legend: **CONFIRMED** = matches source; **CONFIRMED (severity/location ad
 | 31 | Code duplication | CONFIRMED |
 | 32 | Redundant per-frame work | CONFIRMED |
 | 33 | Dead/redundant code | CONFIRMED |
+
+---
+
+## 10. Remediation Status
+
+**Last updated:** 2026-12-13 · **Phase 0 complete** (commit `228cd63abd`).
+
+| Item | Fix applied | State |
+| --- | --- | --- |
+| P0-1 | `ComputeMinMaxGPU` completion handler captures a `std::shared_ptr<std::atomic<float>>` sink; no raw/`__weak` C++ `this` remains in a completion handler. | Done |
+| P0-2 | `SegPoolCounterBuffer` is three 256-byte-aligned slots indexed by `UniformFrameIndex % 3`; CPU zero/read targets the current slot; `didModifyRange:` removed on `Shared` storage. | Done |
+| P0-3 | Counter zeroed on-GPU with a `fillBuffer` blit in the same min-max command buffer; CPU `memset` removed. | Done |
+| P0-4 | Blanking indices clamp against cell extents (`c0/c1/c2`), so `n == 1` axes map to cell 0 instead of `-1`. | Done |
+| P0-5 | 2D-TF clamps tuples to `w*h` and uses the real source component count; Y-axis and mask staging sized from the voxel count, tuples clamped, buffers zero-filled. | Done |
+| P0-6 | `GetColorImage` readback uses `std::vector` instead of `malloc` (per-call leak fixed). | Done |
+
+**Verification**
+
+- Build: `./macos_metal_build.sh --resume` — success.
+- Tests: volume **97/97**, core **175/175**, module **16/16**.
+- Bench (`standard` profile): two post-change runs against the pre-change
+  baseline both reported `PASS` (no Metal/ratio regression beyond the
+  noise-aware 10% gate). Largest baseline delta was `nifti-1024-sd4` at
+  −13.2% (faster). Only notable run-to-run swing was the known fixed-cost
+  `vrc-1024-sd05` case (1.68 → 1.32 ms).
+- P0-2/P0-3 live in the opt-in `MM_SEG` / `MM_BLOCKS` paths; their counter
+  logic was verified by build + source review, not by the default suites.
+
+**Pending:** Phase 1 (P1-1 … P1-15) and Phase 2 (P2-1 … P2-7). P1-14 remains
+a verification/documentation task (intentional OpenGL parity; the SNORM
+`32768` vs `32767` nit is the only open item).
