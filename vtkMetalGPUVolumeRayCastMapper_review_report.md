@@ -357,17 +357,17 @@ Status legend: **CONFIRMED** = matches source; **CONFIRMED (severity/location ad
 **Pending:** Phase 2 (P2-1 … P2-7). P1-14 is now closed (`32767` matches the
 OpenGL CPU normalization).
 
-### Phase 2 — Hygiene (commits `05f689df46`, `dab21aef59`)
+### Phase 2 — Hygiene (commits `05f689df46`, `dab21aef59`, `24424a34fe`)
 
 | Item | Fix applied | State |
 | --- | --- | --- |
 | P2-1 | Released `MTLCompileOptions` and `segFc`; released failed slab/segment partial allocations and the staging buffer on the volume-texture creation failure path. | Done |
 | P2-2 | Pre-warm extracted to `PreWarmVolumePipelines` and invoked at the end of `GPURender`, after min-max/depth/camera/segment/slab key state is final. | Done |
 | P2-3 | Default-on `[TR]` GPU-transpose and `[march] fc_doExit` prints are now behind their debug envs. | Done |
-| P2-4 | Normal-compute and conversion dispatches clamp against `[pso maxTotalThreadsPerThreadgroup]`. | Done |
+| P2-4 | Normal-compute, conversion, and segment-builder dispatches clamp against `[pso maxTotalThreadsPerThreadgroup]`. | Done |
 | P2-5 | Debug `fopen` dumps null-checked; volume/2D-TF/Y-axis/mask/min-max `GetVoidPointer` results guarded. | Done |
 | P2-6 | Removed the duplicate max-chord clamp, an unused `bsZ`, and a duplicated `ResolveNumSlabs` call. | Done |
-| P2-7 | Upload/seg/box/mask assembly deduplication — deferred; large, behavior-preserving refactor with no functional payoff. | Deferred |
+| P2-7 | Feature-mask assembly (`BuildVolumeFeatureMask`) and the segment-builder pass (`EncodeSegmentBuilder`) deduplicated. CreateGlobal/Update upload bodies, the ray-atlas pass, and SetupBuffers box/polydata extraction remain duplicated. | Partial |
 
 **Phase 2 verification:** build success; tests volume **97/97**, core
 **175/175**, module **16/16**; bench `standard` profile reported `PASS` with
