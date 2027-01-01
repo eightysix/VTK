@@ -43,6 +43,25 @@
 #include <cmath>
 
 VTK_ABI_NAMESPACE_BEGIN
+namespace
+{
+// Compare a freshly computed double against a value stored in a VTK array.
+// PolyData points and TCoords are stored as float arrays by default, so an
+// exact double comparison against the read-back value would report a change
+// on every frame (the double -> float -> double round trip is lossy). Compare
+// at the array's actual storage precision so an unchanged polygon stays
+// untouched; otherwise the polydata MTime changes every frame and the Metal
+// mapper releases/rebuilds all buffers and re-uploads the slice texture.
+bool StoredValueEqual(double computed, double stored, int dataType)
+{
+  if (dataType == VTK_FLOAT)
+  {
+    return static_cast<float>(computed) == static_cast<float>(stored);
+  }
+  return computed == stored;
+}
+}
+
 vtkStandardNewMacro(vtkMetalImageSliceMapper);
 
 //------------------------------------------------------------------------------
@@ -414,18 +433,24 @@ void vtkMetalImageSliceMapper::RenderPolygon(
 
     polygonChanged = (polyPoints->GetNumberOfPoints() != 4) ||
       (textured && polyTCoords && polyTCoords->GetNumberOfTuples() != 4);
+    const int pointType = polyPoints->GetDataType();
+    const int tcoordType = polyTCoords ? polyTCoords->GetDataType() : VTK_FLOAT;
     for (int i = 0; i < 4 && !polygonChanged; i++)
     {
       polyPoints->GetPoint(i, cur);
-      polygonChanged = (cur[0] != coords[3 * i] || cur[1] != coords[3 * i + 1] ||
-        cur[2] != coords[3 * i + 2]);
+      polygonChanged =
+        !StoredValueEqual(coords[3 * i], cur[0], pointType) ||
+        !StoredValueEqual(coords[3 * i + 1], cur[1], pointType) ||
+        !StoredValueEqual(coords[3 * i + 2], cur[2], pointType);
     }
     if (!polygonChanged && textured && polyTCoords)
     {
       for (int i = 0; i < 4 && !polygonChanged; i++)
       {
         polyTCoords->GetTuple(i, curT);
-        polygonChanged = (curT[0] != tcoords[2 * i] || curT[1] != tcoords[2 * i + 1]);
+        polygonChanged =
+          !StoredValueEqual(tcoords[2 * i], curT[0], tcoordType) ||
+          !StoredValueEqual(tcoords[2 * i + 1], curT[1], tcoordType);
       }
     }
 
@@ -468,11 +493,16 @@ void vtkMetalImageSliceMapper::RenderPolygon(
 
     polygonChanged = (polyPoints->GetNumberOfPoints() != ncoords) ||
       (textured && polyTCoords && polyTCoords->GetNumberOfTuples() != ncoords);
+    const int pointType = polyPoints->GetDataType();
+    const int tcoordType = polyTCoords ? polyTCoords->GetDataType() : VTK_FLOAT;
     for (vtkIdType i = 0; i < ncoords && !polygonChanged; i++)
     {
       points->GetPoint(i, cur);
       polyPoints->GetPoint(i, coord);
-      polygonChanged = (cur[0] != coord[0] || cur[1] != coord[1] || cur[2] != coord[2]);
+      polygonChanged =
+        !StoredValueEqual(cur[0], coord[0], pointType) ||
+        !StoredValueEqual(cur[1], coord[1], pointType) ||
+        !StoredValueEqual(cur[2], coord[2], pointType);
     }
     if (!polygonChanged && textured && polyTCoords)
     {
@@ -485,7 +515,9 @@ void vtkMetalImageSliceMapper::RenderPolygon(
         tcoord[0] = (coord[0] - xshift) / xscale;
         tcoord[1] = (coord[1] - yshift) / yscale;
         polyTCoords->GetTuple(i, curT);
-        polygonChanged = (curT[0] != tcoord[0] || curT[1] != tcoord[1]);
+        polygonChanged =
+          !StoredValueEqual(tcoord[0], curT[0], tcoordType) ||
+          !StoredValueEqual(tcoord[1], curT[1], tcoordType);
       }
     }
 
