@@ -359,7 +359,9 @@ BenchStats BenchmarkScene(
   // for a benchmark that never captures.
   if (backend == vtkMetalScenes::BackendKind::Metal)
   {
-    vtkCocoaMetalRenderWindow::SafeDownCast(renWin)->SetColorReadbackEnabled(false);
+    auto* metalWindow = vtkCocoaMetalRenderWindow::SafeDownCast(renWin);
+    metalWindow->SetColorReadbackEnabled(false);
+    metalWindow->SetDepthReadbackEnabled(false);
   }
 
   // Render both backends into offscreen buffers for the timed loop. On recent

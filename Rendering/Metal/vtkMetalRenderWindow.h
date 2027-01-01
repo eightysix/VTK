@@ -138,10 +138,20 @@ public:
    * Toggle the per-frame color read-back blit (drawable -> shared texture).
    * Enabled by default so GetPixelData/GetRGBACharPixelData can read back the
    * rendered frame. Disable to remove the blit's per-frame overhead when no
-   * image is being captured (e.g. while benchmarking).
+   * image is being captured (e.g. while benchmarking). The shared color-copy
+   * texture is allocated lazily on the first render with read-back enabled.
    */
   vtkSetMacro(ColorReadbackEnabled, bool);
   vtkGetMacro(ColorReadbackEnabled, bool);
+
+  /**
+   * Toggle the per-frame depth read-back blit (depth -> shared texture).
+   * Enabled by default so GetZbufferData can read back the rendered depth.
+   * Independent of ColorReadbackEnabled so color-only captures can skip the
+   * depth blit and its shared texture allocation.
+   */
+  vtkSetMacro(DepthReadbackEnabled, bool);
+  vtkGetMacro(DepthReadbackEnabled, bool);
 
 #ifdef __OBJC__
   /**
@@ -217,6 +227,27 @@ public:
    */
   int GetPixelData(
     int x1, int y1, int x2, int y2, int front, vtkUnsignedCharArray* data, int right = 0) override;
+
+  /**
+   * Read the color framebuffer back directly as BGRA bytes into the caller's
+   * buffer (width * height * 4 bytes, rows bottom-up in VTK window
+   * coordinates). Returns 1 on success, 0 on failure (for example when color
+   * read-back is disabled or the copy texture is not allocated). This avoids
+   * the BGRA -> RGB -> BGRA channel conversion and temporary allocations of
+   * the RGB/RGBA helpers.
+   */
+  int GetBGRAPixelData(int x1, int y1, int x2, int y2, unsigned char* data);
+
+  /**
+   * Read the color framebuffer back into a caller-provided buffer as RGB
+   * (components == 3) or RGBA (components == 4). When topDown is true rows are
+   * emitted top-down; otherwise rows are bottom-up in VTK window coordinates.
+   * Avoids the allocation of GetPixelData/GetRGBACharPixelData and lets
+   * callers that need top-left image layouts skip a second row copy.
+   * Returns 1 on success, 0 on failure.
+   */
+  int GetPixelDataInto(int x1, int y1, int x2, int y2, unsigned char* data,
+    int components, bool topDown = false);
 
   /**
    * Read the color framebuffer back as RGBARGBA (4 components per pixel).
@@ -447,8 +478,14 @@ protected:
 
   // When true, the resolved color buffer is blitted into the shared color-copy
   // texture at the end of each frame so GetPixelData/GetRGBACharPixelData can
-  // read it back. Defaults to true; benchmark drivers disable it.
+  // read it back. Defaults to true; benchmark drivers disable it. The texture
+  // itself is allocated lazily while this flag is enabled.
   bool ColorReadbackEnabled = true;
+
+  // When true, the resolved depth buffer is blitted into the shared depth-copy
+  // texture so GetZbufferData can read it back. Kept separate from color
+  // read-back so snapshots do not allocate/copy an unused depth texture.
+  bool DepthReadbackEnabled = true;
 
   // Shared shader library — compiled once and reused across all pipelines.
   // Released in Finalize() and lazily recompiled on the next render. Atomic so
@@ -474,10 +511,19 @@ private:
 
   /**
    * Copy a region of the shared color-copy texture into a byte buffer.
-   * ncomp is 3 (RGB) or 4 (RGBA). Output rows are bottom-up (VTK convention)
-   * and BGRA is converted to RGB(A). Returns 1 on success, 0 on failure.
+   * ncomp is 3 (RGB) or 4 (RGBA). BGRA is converted to RGB(A). Output rows
+   * are bottom-up (VTK convention) unless topDown is true. Returns 1 on
+   * success, 0 on failure.
    */
-  int ReadColorCopyData(int x, int y, int width, int height, int ncomp, void* dest);
+  int ReadColorCopyData(int x, int y, int width, int height, int ncomp, void* dest,
+    bool topDown = false);
+
+  /**
+   * Copy a region of the shared color-copy texture into a caller-provided
+   * BGRA buffer without channel conversion. Rows are emitted bottom-up (VTK
+   * convention). Returns 1 on success, 0 on failure.
+   */
+  int ReadColorCopyDataBGRA(int x, int y, int width, int height, void* dest);
 
   /**
    * Write a bottom-up VTK image (3 or 4 components per pixel) into the color

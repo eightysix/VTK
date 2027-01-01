@@ -1288,53 +1288,52 @@ void vtkMetalRenderer::DeviceRender()
     }
 
 #ifdef VTK_METAL_ENABLE_COLOR_READBACK
-    // === Phase 4: Copy the resolved color buffer to a shared texture so the
-    // CPU can read it back (vtkRenderWindow::GetPixelData and the image-based
-    // regression tests). The blit is scheduled before present on this same
-    // command buffer, so it always captures the final frame. Compiled only
-    // into test builds so production frames do not pay for this copy.
+    // === Phase 4: Copy the resolved color/depth buffers to shared textures
+    // so the CPU can read them back (GetPixelData/GetRGBACharPixelData and
+    // GetZbufferData). Both read-back paths are independent and only run when
+    // enabled; color-only captures skip the depth blit and texture entirely.
+    // A single blit encoder carries both copies when both are enabled.
     {
       id<MTLTexture> colorCopyTex = (__bridge id<MTLTexture>)renWin->ColorCopyTexture;
-      if (colorCopyTex && renWin->GetColorReadbackEnabled())
-      {
-        id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
-        blit.label = @"VTK Color Readback Copy";
-        [blit copyFromTexture:colorTarget
-                  sourceSlice:0
-                  sourceLevel:0
-                 sourceOrigin:MTLOriginMake(0, 0, 0)
-                   sourceSize:MTLSizeMake((NSUInteger)colorTarget.width,
-                         (NSUInteger)colorTarget.height, 1)
-                    toTexture:colorCopyTex
-             destinationSlice:0
-             destinationLevel:0
-            destinationOrigin:MTLOriginMake(0, 0, 0)];
-        [blit endEncoding];
-      }
-    }
-
-    // Copy the resolved depth buffer to a shared texture so the CPU can read
-    // it back (vtkRenderWindow::GetZbufferData → vtkSelectVisiblePoints and
-    // vtkWorldPointPicker). The non-MSAA DepthTexture always holds the final
-    // depth: it is the render target when MSAA is off, and the MSAA depth
-    // resolve target when MSAA is on (see the opaque and volume passes).
-    {
       id<MTLTexture> depthCopyTex = (__bridge id<MTLTexture>)renWin->DepthCopyTexture;
       id<MTLTexture> depthTex = (__bridge id<MTLTexture>)renWin->DepthTexture;
-      if (depthCopyTex && depthTex && renWin->GetColorReadbackEnabled())
+
+      const bool copyColor = colorCopyTex && renWin->GetColorReadbackEnabled();
+      const bool copyDepth =
+        depthCopyTex && depthTex && renWin->GetDepthReadbackEnabled();
+      if (copyColor || copyDepth)
       {
         id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
-        blit.label = @"VTK Depth Readback Copy";
-        [blit copyFromTexture:depthTex
-                  sourceSlice:0
-                  sourceLevel:0
-                 sourceOrigin:MTLOriginMake(0, 0, 0)
-                   sourceSize:MTLSizeMake((NSUInteger)depthTex.width,
-                         (NSUInteger)depthTex.height, 1)
-                    toTexture:depthCopyTex
-             destinationSlice:0
-             destinationLevel:0
-            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        blit.label = @"VTK Readback Copy";
+        if (copyColor)
+        {
+          [blit copyFromTexture:colorTarget
+                    sourceSlice:0
+                    sourceLevel:0
+                   sourceOrigin:MTLOriginMake(0, 0, 0)
+                     sourceSize:MTLSizeMake((NSUInteger)colorTarget.width,
+                           (NSUInteger)colorTarget.height, 1)
+                      toTexture:colorCopyTex
+               destinationSlice:0
+               destinationLevel:0
+              destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+        if (copyDepth)
+        {
+          // The non-MSAA DepthTexture always holds the final depth: it is the
+          // render target when MSAA is off, and the MSAA depth resolve target
+          // when MSAA is on (see the opaque and volume passes).
+          [blit copyFromTexture:depthTex
+                    sourceSlice:0
+                    sourceLevel:0
+                   sourceOrigin:MTLOriginMake(0, 0, 0)
+                     sourceSize:MTLSizeMake((NSUInteger)depthTex.width,
+                           (NSUInteger)depthTex.height, 1)
+                      toTexture:depthCopyTex
+               destinationSlice:0
+               destinationLevel:0
+              destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
         [blit endEncoding];
       }
     }

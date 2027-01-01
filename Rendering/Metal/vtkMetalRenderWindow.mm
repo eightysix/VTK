@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -698,18 +699,48 @@ void vtkMetalRenderWindow::Render()
       }
 
 #ifdef VTK_METAL_ENABLE_COLOR_READBACK
-      id<MTLTexture> colorCopyTex = (id<MTLTexture>)this->ColorCopyTexture;
-      if (!colorCopyTex || colorCopyTex.width != (NSUInteger)this->Size[0] ||
-          colorCopyTex.height != (NSUInteger)this->Size[1])
+      // Allocate read-back textures lazily: windows that do not capture frames
+      // should not pay for unused window-sized shared textures. If a texture
+      // already exists at a stale size while disabled, release it so resizing
+      // does not keep old allocations.
+      if (this->GetColorReadbackEnabled())
       {
-        this->RecreateColorCopyTexture();
+        id<MTLTexture> colorCopyTex = (id<MTLTexture>)this->ColorCopyTexture;
+        if (!colorCopyTex || colorCopyTex.width != (NSUInteger)this->Size[0] ||
+          colorCopyTex.height != (NSUInteger)this->Size[1])
+        {
+          this->RecreateColorCopyTexture();
+        }
+      }
+      else if (this->ColorCopyTexture)
+      {
+        id<MTLTexture> colorCopyTex = (id<MTLTexture>)this->ColorCopyTexture;
+        if (colorCopyTex.width != (NSUInteger)this->Size[0] ||
+          colorCopyTex.height != (NSUInteger)this->Size[1])
+        {
+          [(id)this->ColorCopyTexture release];
+          this->ColorCopyTexture = nullptr;
+        }
       }
 
-      id<MTLTexture> depthCopyTex = (id<MTLTexture>)this->DepthCopyTexture;
-      if (!depthCopyTex || depthCopyTex.width != (NSUInteger)this->Size[0] ||
-          depthCopyTex.height != (NSUInteger)this->Size[1])
+      if (this->GetDepthReadbackEnabled())
       {
-        this->RecreateDepthCopyTexture();
+        id<MTLTexture> depthCopyTex = (id<MTLTexture>)this->DepthCopyTexture;
+        if (!depthCopyTex || depthCopyTex.width != (NSUInteger)this->Size[0] ||
+          depthCopyTex.height != (NSUInteger)this->Size[1])
+        {
+          this->RecreateDepthCopyTexture();
+        }
+      }
+      else if (this->DepthCopyTexture)
+      {
+        id<MTLTexture> depthCopyTex = (id<MTLTexture>)this->DepthCopyTexture;
+        if (depthCopyTex.width != (NSUInteger)this->Size[0] ||
+          depthCopyTex.height != (NSUInteger)this->Size[1])
+        {
+          [(id)this->DepthCopyTexture release];
+          this->DepthCopyTexture = nullptr;
+        }
       }
 #endif
 
@@ -1021,7 +1052,7 @@ void vtkMetalRenderWindow::GetIdsData(int x1, int y1, int x2, int y2,
 
 //------------------------------------------------------------------------------
 int vtkMetalRenderWindow::ReadColorCopyData(
-  int x, int y, int width, int height, int ncomp, void* dest)
+  int x, int y, int width, int height, int ncomp, void* dest, bool topDown)
 {
 #ifndef VTK_METAL_ENABLE_COLOR_READBACK
   (void)x;
@@ -1030,6 +1061,7 @@ int vtkMetalRenderWindow::ReadColorCopyData(
   (void)height;
   (void)ncomp;
   (void)dest;
+  (void)topDown;
   return 0;
 #else
   if (!dest)
@@ -1073,32 +1105,151 @@ int vtkMetalRenderWindow::ReadColorCopyData(
     // (VTK convention), matching vtkOpenGLRenderWindow::GetPixelData.
     const int firstTexRow = (texH - 1) - (yMin + h - 1);
     MTLRegion region = MTLRegionMake2D(xMin, firstTexRow, w, h);
-    std::vector<uint8_t> texData(w * h * 4);
-    [colorTex getBytes:texData.data() bytesPerRow:w * 4 fromRegion:region mipmapLevel:0];
+    std::unique_ptr<uint8_t[]> texData(new uint8_t[static_cast<size_t>(w) * h * 4]);
+    [colorTex getBytes:texData.get()
+           bytesPerRow:w * 4
+            fromRegion:region
+           mipmapLevel:0];
 
-    // Copy into the output array (bottom-up) with BGRA → RGB(A) channel
-    // conversion.
+    // Copy into the output array with BGRA → RGB(A) channel conversion.
+    // Keep the loop specialized on component count and row direction so the
+    // compiler can optimize the common full-frame cases.
     unsigned char* out = static_cast<unsigned char*>(dest);
-    for (int row = 0; row < h; ++row)
+    if (ncomp == 4)
     {
-      const int vtkRow = yMin + row;
-      const int srcRow = (yMin + h - 1) - vtkRow; // rows are reversed in the texture
-      for (int col = 0; col < w; ++col)
+      for (int row = 0; row < h; ++row)
       {
-        const uint8_t* src = &texData[(srcRow * w + col) * 4];
-        unsigned char* dst = &out[(row * w + col) * ncomp];
-        dst[0] = src[2]; // B
-        dst[1] = src[1]; // G
-        dst[2] = src[0]; // R
-        if (ncomp == 4)
+        const int srcRow = topDown ? row : (h - 1 - row);
+        const uint8_t* src = &texData[static_cast<size_t>(srcRow) * w * 4];
+        unsigned char* dst = out + static_cast<size_t>(row) * w * 4;
+        for (int col = 0; col < w; ++col)
         {
-          dst[3] = src[3]; // A
+          const uint8_t* s = src + static_cast<size_t>(col) * 4;
+          unsigned char* d = dst + static_cast<size_t>(col) * 4;
+          d[0] = s[2];
+          d[1] = s[1];
+          d[2] = s[0];
+          d[3] = s[3];
+        }
+      }
+    }
+    else
+    {
+      for (int row = 0; row < h; ++row)
+      {
+        const int srcRow = topDown ? row : (h - 1 - row);
+        const uint8_t* src = &texData[static_cast<size_t>(srcRow) * w * 4];
+        unsigned char* dst = out + static_cast<size_t>(row) * w * 3;
+        for (int col = 0; col < w; ++col)
+        {
+          const uint8_t* s = src + static_cast<size_t>(col) * 4;
+          unsigned char* d = dst + static_cast<size_t>(col) * 3;
+          d[0] = s[2];
+          d[1] = s[1];
+          d[2] = s[0];
         }
       }
     }
     return 1;
   }
 #endif
+}
+
+//------------------------------------------------------------------------------
+int vtkMetalRenderWindow::ReadColorCopyDataBGRA(
+  int x, int y, int width, int height, void* dest)
+{
+#ifndef VTK_METAL_ENABLE_COLOR_READBACK
+  (void)x;
+  (void)y;
+  (void)width;
+  (void)height;
+  (void)dest;
+  return 0;
+#else
+  if (!dest || width <= 0 || height <= 0)
+  {
+    return 0;
+  }
+
+  @autoreleasepool
+  {
+    id<MTLTexture> colorTex = (__bridge id<MTLTexture>)this->ColorCopyTexture;
+    if (!colorTex)
+    {
+      return 0;
+    }
+
+    const int texW = static_cast<int>(colorTex.width);
+    const int texH = static_cast<int>(colorTex.height);
+    if (x < 0 || y < 0 || x + width > texW || y + height > texH)
+    {
+      return 0;
+    }
+
+    this->WaitForCompletion();
+
+    // The requested rect uses VTK window coordinates (bottom-left origin),
+    // while the texture is top-origin. Read the contiguous region directly
+    // into the destination (no intermediate staging vector and no channel
+    // conversion), then reverse the rows in place to VTK's bottom-up order.
+    const int firstTexRow = (texH - 1) - (y + height - 1);
+    MTLRegion region = MTLRegionMake2D(x, firstTexRow, width, height);
+    const size_t rowBytes = static_cast<size_t>(width) * 4;
+    unsigned char* out = static_cast<unsigned char*>(dest);
+    [colorTex getBytes:out bytesPerRow:rowBytes fromRegion:region mipmapLevel:0];
+
+    for (int row = 0; row < height / 2; ++row)
+    {
+      unsigned char* first = out + static_cast<size_t>(row) * rowBytes;
+      unsigned char* last = out + static_cast<size_t>(height - 1 - row) * rowBytes;
+      std::swap_ranges(first, first + rowBytes, last);
+    }
+    return 1;
+  }
+#endif
+}
+
+//------------------------------------------------------------------------------
+int vtkMetalRenderWindow::GetBGRAPixelData(
+  int x1, int y1, int x2, int y2, unsigned char* data)
+{
+  if (!data)
+  {
+    return 0;
+  }
+  const int x_low = std::min(x1, x2);
+  const int x_hi = std::max(x1, x2);
+  const int y_low = std::min(y1, y2);
+  const int y_hi = std::max(y1, y2);
+  const int width = (x_hi - x_low) + 1;
+  const int height = (y_hi - y_low) + 1;
+  if (width <= 0 || height <= 0)
+  {
+    return 0;
+  }
+  return this->ReadColorCopyDataBGRA(x_low, y_low, width, height, data);
+}
+
+//------------------------------------------------------------------------------
+int vtkMetalRenderWindow::GetPixelDataInto(
+  int x1, int y1, int x2, int y2, unsigned char* data, int components, bool topDown)
+{
+  if (!data || (components != 3 && components != 4))
+  {
+    return 0;
+  }
+  const int x_low = std::min(x1, x2);
+  const int x_hi = std::max(x1, x2);
+  const int y_low = std::min(y1, y2);
+  const int y_hi = std::max(y1, y2);
+  const int width = (x_hi - x_low) + 1;
+  const int height = (y_hi - y_low) + 1;
+  if (width <= 0 || height <= 0)
+  {
+    return 0;
+  }
+  return this->ReadColorCopyData(x_low, y_low, width, height, components, data, topDown);
 }
 
 //------------------------------------------------------------------------------
