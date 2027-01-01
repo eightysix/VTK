@@ -24,8 +24,8 @@ were SD4 duplicates; real Airways blocks-on fine is ~36-40 ms at 1024 and
 
 Poly-data cases mirror the complexity-scaling and mapper scenes in
 TestMetalGLVisualComparison (`--bench --complexity`) and
-MetalGLNearParityAnalysis.md; they intentionally have no doc_ms reference
-because the doc numbers predate the current tree.
+MetalGLNearParityAnalysis.md. Their doc_ms/doc_ratio references are the
+Jan 2027 reps-7 baseline; the older doc numbers predate the current tree.
 
 The harness is the existing vtkMetalGLVisualComparison --bench mode: each
 case renders a scene with GL and Metal, synchronizes inside the timed region,
@@ -172,31 +172,47 @@ def _cases_quick() -> list[Case]:
 
 def _poly_cases() -> list[Case]:
     cpx = [
-        ("polydata-geom-lo", "CpxGeomLo", "4x4 sphere grid, lean opaque"),
-        ("polydata-geom-hi", "CpxGeomHi", "10x10 sphere grid, lean opaque"),
-        ("polydata-geom-big", "CpxGeomBig", "16x16 sphere grid, lean opaque"),
-        ("polydata-point-lo", "CpxPointLo", "4x4 sphere grid, per-point scalars"),
-        ("polydata-point-hi", "CpxPointHi", "10x10 sphere grid, per-point scalars"),
-        ("polydata-point-big", "CpxPointBig", "16x16 sphere grid, per-point scalars"),
-        ("polydata-cell-lo", "CpxCellLo", "4x4 sphere grid, per-cell scalars (CellColor scene)"),
-        ("polydata-cell-hi", "CpxCellHi", "10x10 sphere grid, per-cell scalars"),
-        ("polydata-cell-big", "CpxCellBig", "16x16 sphere grid, per-cell scalars"),
-        ("polydata-actor-lo", "CpxActorLo", "8x8 actor grid, draw-call bound"),
-        ("polydata-actor-hi", "CpxActorHi", "32x32 actor grid, draw-call bound"),
+        ("polydata-geom-lo", "CpxGeomLo", "4x4 sphere grid, lean opaque",
+         0.40, 0.800),
+        ("polydata-geom-hi", "CpxGeomHi", "10x10 sphere grid, lean opaque",
+         1.69, 0.889),
+        ("polydata-geom-big", "CpxGeomBig", "16x16 sphere grid, lean opaque",
+         2.65, 1.015),
+        ("polydata-point-lo", "CpxPointLo", "4x4 sphere grid, per-point scalars",
+         0.42, 0.824),
+        ("polydata-point-hi", "CpxPointHi", "10x10 sphere grid, per-point scalars",
+         1.74, 0.902),
+        ("polydata-point-big", "CpxPointBig", "16x16 sphere grid, per-point scalars",
+         2.66, 0.896),
+        ("polydata-cell-lo", "CpxCellLo",
+         "4x4 sphere grid, per-cell scalars (CellColor scene)", 0.41, 0.759),
+        ("polydata-cell-hi", "CpxCellHi", "10x10 sphere grid, per-cell scalars",
+         1.86, 0.989),
+        ("polydata-cell-big", "CpxCellBig", "16x16 sphere grid, per-cell scalars",
+         2.75, 0.989),
+        ("polydata-actor-lo", "CpxActorLo", "8x8 actor grid, draw-call bound",
+         0.60, 0.759),
+        ("polydata-actor-hi", "CpxActorHi", "32x32 actor grid, draw-call bound",
+         6.73, 0.754),
     ]
     out = [
-        _case(name, scene, "-", 800, complexity=True, note=note)
-        for name, scene, note in cpx
+        _case(name, scene, "-", 800, complexity=True,
+              doc_ms=doc_ms, doc_ratio=doc_ratio, note=note)
+        for name, scene, note, doc_ms, doc_ratio in cpx
     ]
     out += [
         _case("polydata-composite", "CompositePolyDataMapper", "-", 600,
-              height=300, note="composite poly-data mapper"),
+              height=300, doc_ms=0.26, doc_ratio=0.722,
+              note="composite poly-data mapper"),
         _case("polydata-glyph3d", "Glyph3DMapper", "-", 600,
-              height=300, note="glyph 3D mapper"),
+              height=300, doc_ms=0.33, doc_ratio=0.971,
+              note="glyph 3D mapper"),
         _case("polydata-2d", "PolyDataMapper2D", "-", 600,
-              height=300, note="2D overlay poly-data mapper"),
+              height=300, doc_ms=0.28, doc_ratio=0.800,
+              note="2D overlay poly-data mapper"),
         _case("polydata-texture", "Texture", "-", 600,
-              height=300, note="textured poly-data mapper"),
+              height=300, doc_ms=0.25, doc_ratio=0.694,
+              note="textured poly-data mapper"),
     ]
     return out
 
