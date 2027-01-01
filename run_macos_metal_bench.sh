@@ -1,10 +1,11 @@
 #!/bin/bash
 #
-# Benchmark the Metal volume-raycast harness and check for regressions.
+# Benchmark the Metal/GL rendering harness and check for regressions.
 #
-# The cases mirror the post-cull matrix in volume_suite_handoff.md plus
-# perf_investigation_part2.md (mv9 default, auto-dense, W1PRE, blue-noise
-# jitter). The build tree must already exist and contain
+# The default standard profile includes the post-cull volume-raycast matrix
+# from volume_suite_handoff.md and perf_investigation_part2.md (mv9 default,
+# auto-dense, W1PRE, blue-noise jitter) plus poly-data mapper complexity and
+# draw-call scenes. The build tree must already exist and contain
 # vtkMetalGLVisualComparison:
 #
 #   ./macos_metal_build.sh --resume --tests
@@ -18,8 +19,9 @@
 #   ./run_macos_metal_bench.sh --build --compare
 #   ./run_macos_metal_bench.sh --nifti /path/to/file.nii.gz --compare
 #
-# Profiles: quick (1024 only), standard (1024 + 2048, default), full
-# (also 4096, oblique views, presets, SynthVolume). --tolerance defaults to
+# Profiles: quick (1024 volume subset), standard (1024 + 2048 volume plus
+# poly-data mapper scenes, default), full (also 4096, oblique views, presets,
+# SynthVolume). --tolerance defaults to
 # 10%. The script rejects a binary older than MetalShaders.metal or the
 # volume/poly data mappers; pass --allow-stale to override.
 #

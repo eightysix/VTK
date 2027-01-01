@@ -36,18 +36,21 @@ require a GUI login session.
 
 ## Benchmark Commands
 
-After a `--tests` build, record a same-machine Metal/GL volume-raycast
-baseline and check later shader changes against it:
+After a `--tests` build, record a same-machine Metal/GL rendering baseline and
+check later shader/mapper changes against it:
 
 ```
 ./run_macos_metal_bench.sh --save
 ./run_macos_metal_bench.sh --compare
 ```
 
-The default `standard` profile mirrors the latest post-cull matrix
-(`volume_suite_handoff.md` plus `perf_investigation_part2.md`): NIFTI identity
-and DICOM Y at 1024/2048, SD4/SD0.5, plus VolumeRayCast. Use `--profile quick`
-for the 1024-only subset, `--profile full` for 4096/oblique/preset cases, and
+The default `standard` profile includes the latest post-cull volume matrix
+(`volume_suite_handoff.md` plus `perf_investigation_part2.md`: NIFTI identity
+and DICOM Y at 1024/2048, SD4/SD0.5, plus VolumeRayCast) and poly-data mapper
+complexity scenes (`polydata-*`: CpxGeom/CpxPoint/CpxCell/CpxActor,
+CompositePolyDataMapper, Glyph3DMapper, PolyDataMapper2D, Texture). Use
+`--profile quick` for the 1024-only volume subset, `--profile full` for
+4096/oblique/preset volume cases, and
 `--tolerance N` to change
 the default 10% gate. `--compare` fails only when both Metal ms and M/GL
 regress beyond tolerance (or Metal alone with `--metal-only`). The script does

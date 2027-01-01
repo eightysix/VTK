@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Benchmark the Metal/GL volume-raycast harness and gate against a baseline.
+"""Benchmark the Metal/GL rendering harness and gate against a baseline.
 
-The cases mirror the latest canonical measurements: the Sep 5 2026 post-cull
-follow-up in Rendering/Metal/PerformanceInvestigation/volume_suite_handoff.md
+The default `standard` profile includes the volume-raycast matrix below plus
+poly-data mapper scenes: the `CpxGeom*`/`CpxPoint*`/`CpxCell*`/`CpxActor*`
+complexity scenes and the composite/glyph/2D/texture mapper scenes. The `quick`
+profile remains the 1024 volume subset.
+
+The volume cases mirror the latest canonical measurements: the Sep 5 2026
+post-cull follow-up in Rendering/Metal/PerformanceInvestigation/volume_suite_handoff.md
 (plus perf_investigation_part2.md sections 28-34/41): mv9 default, auto-dense,
 W1PRE default, blue-noise tile jitter, NIFTI identity, DICOM with and without
 forced Y transpose.
@@ -16,6 +21,11 @@ handoff numbers where available.
 The docs' own errata also correct the DICOM SD0.5 rows: the old 14 ms values
 were SD4 duplicates; real Airways blocks-on fine is ~36-40 ms at 1024 and
 ~96 ms at 2048 (§26.4/§26.6). Those refs are used below.
+
+Poly-data cases mirror the complexity-scaling and mapper scenes in
+TestMetalGLVisualComparison (`--bench --complexity`) and
+MetalGLNearParityAnalysis.md; they intentionally have no doc_ms reference
+because the doc numbers predate the current tree.
 
 The harness is the existing vtkMetalGLVisualComparison --bench mode: each
 case renders a scene with GL and Metal, synchronizes inside the timed region,
@@ -106,6 +116,8 @@ class Case:
     doc_ms: Optional[float] = None
     doc_ratio: Optional[float] = None
     note: str = ""
+    height: Optional[int] = None
+    complexity: bool = False
 
     def env_dict(self) -> dict[str, str]:
         return dict(self.env)
@@ -121,6 +133,8 @@ def _case(
     doc_ms: Optional[float] = None,
     doc_ratio: Optional[float] = None,
     note: str = "",
+    height: Optional[int] = None,
+    complexity: bool = False,
 ) -> Case:
     return Case(
         name=name,
@@ -132,6 +146,8 @@ def _case(
         doc_ms=doc_ms,
         doc_ratio=doc_ratio,
         note=note,
+        height=height,
+        complexity=complexity,
     )
 
 
@@ -154,6 +170,37 @@ def _cases_quick() -> list[Case]:
     ]
 
 
+def _poly_cases() -> list[Case]:
+    cpx = [
+        ("polydata-geom-lo", "CpxGeomLo", "4x4 sphere grid, lean opaque"),
+        ("polydata-geom-hi", "CpxGeomHi", "10x10 sphere grid, lean opaque"),
+        ("polydata-geom-big", "CpxGeomBig", "16x16 sphere grid, lean opaque"),
+        ("polydata-point-lo", "CpxPointLo", "4x4 sphere grid, per-point scalars"),
+        ("polydata-point-hi", "CpxPointHi", "10x10 sphere grid, per-point scalars"),
+        ("polydata-point-big", "CpxPointBig", "16x16 sphere grid, per-point scalars"),
+        ("polydata-cell-lo", "CpxCellLo", "4x4 sphere grid, per-cell scalars (CellColor scene)"),
+        ("polydata-cell-hi", "CpxCellHi", "10x10 sphere grid, per-cell scalars"),
+        ("polydata-cell-big", "CpxCellBig", "16x16 sphere grid, per-cell scalars"),
+        ("polydata-actor-lo", "CpxActorLo", "8x8 actor grid, draw-call bound"),
+        ("polydata-actor-hi", "CpxActorHi", "32x32 actor grid, draw-call bound"),
+    ]
+    out = [
+        _case(name, scene, "-", 800, complexity=True, note=note)
+        for name, scene, note in cpx
+    ]
+    out += [
+        _case("polydata-composite", "CompositePolyDataMapper", "-", 600,
+              height=300, note="composite poly-data mapper"),
+        _case("polydata-glyph3d", "Glyph3DMapper", "-", 600,
+              height=300, note="glyph 3D mapper"),
+        _case("polydata-2d", "PolyDataMapper2D", "-", 600,
+              height=300, note="2D overlay poly-data mapper"),
+        _case("polydata-texture", "Texture", "-", 600,
+              height=300, note="textured poly-data mapper"),
+    ]
+    return out
+
+
 def _cases_standard() -> list[Case]:
     out = _cases_quick()
     out += [
@@ -173,6 +220,7 @@ def _cases_standard() -> list[Case]:
         _case("dicom-auto-1024-sd05", "DICOMVolume", "0.5", 1024,
               requires="dicom", doc_ms=15.8, note="post-cull auto-X (094 ref 15.8)"),
     ]
+    out += _poly_cases()
     return out
 
 
@@ -357,15 +405,18 @@ def _run_case(case: Case, binary: Path, args: argparse.Namespace,
               run_dir: Path, index: int, total: int) -> dict:
     env = _clean_env()
     env.update(case.env_dict())
-    env["VTK_METAL_TEST_SAMPLE_DISTANCE"] = case.sd
+    if case.sd and case.sd != "-":
+        env["VTK_METAL_TEST_SAMPLE_DISTANCE"] = case.sd
 
     with tempfile.TemporaryDirectory(prefix="metal_bench_") as out_dir:
         cmd = [
             str(binary), "--bench", "--scene", case.scene,
             "--frames", str(args.frames), "--reps", str(args.reps),
-            "--size", f"{case.size}x{case.size}", "--warmup", "0",
+            "--size", f"{case.size}x{case.height or case.size}", "--warmup", "0",
             "--out", out_dir,
         ]
+        if case.complexity:
+            cmd += ["--complexity"]
         if args.metal_only:
             cmd += ["--backend", "metal"]
         if case.requires == "dicom" and dicom is not None:
@@ -393,6 +444,7 @@ def _run_case(case: Case, binary: Path, args: argparse.Namespace,
         "scene": case.scene,
         "sample_distance": case.sd,
         "size": case.size,
+        "height": case.height or case.size,
         "env": case.env_dict(),
         "doc_ms": case.doc_ms,
         "doc_ratio": case.doc_ratio,
@@ -558,7 +610,7 @@ def _load_json(path: Path) -> dict:
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Benchmark Metal vs GL volume ray marching and compare to a saved baseline.",
+        description="Benchmark Metal vs GL rendering scenes and compare to a saved baseline.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
@@ -609,12 +661,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             parser.error("--case matched no cases")
     if args.list:
         print(f"profile: {args.profile}")
-        print(f"  {'case':28s} {'scene':20s} {'SD':>5s} {'size':>5s} {'needs':>6s}"
+        print(f"  {'case':28s} {'scene':24s} {'SD':>5s} {'size':>9s} {'needs':>6s}"
               f" {'doc ms':>7s} {'doc M/GL':>8s}  note")
         for c in cases:
             doc_ms = f"{c.doc_ms:7.2f}" if c.doc_ms is not None else f"{'-':>7s}"
             doc_r = f"{c.doc_ratio:8.3f}" if c.doc_ratio is not None else f"{'-':>8s}"
-            print(f"  {c.name:28s} {c.scene:20s} {c.sd:>5s} {c.size:5d}"
+            size = f"{c.size}x{c.height}" if c.height else str(c.size)
+            print(f"  {c.name:28s} {c.scene:24s} {c.sd:>5s} {size:>9s}"
                   f" {c.requires or '-':>6s} {doc_ms} {doc_r}  {c.note}")
         return 0
 
