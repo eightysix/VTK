@@ -476,10 +476,11 @@ private:
   // depth/camera-inside PSO specialization: scenes without scene depth or
   // with an outside camera keep the §18 dead-strip diet exactly, while
   // polydata/camera-inside scenes compile the fuller variant on demand
-  // through the PipelineCache key (1<<16/1<<17). Written adjacently to the
+  // through the PipelineCache key (1<<16/1<<17/1<<20). Written adjacently to the
   // matching uniforms so key/fc/uniforms can never disagree within a frame.
   bool DepthKeyActive = false;
   bool CameraKeyActive = false;
+  bool CameraFarClipKeyActive = false;
 
   bool PreferHalfPrecision = true;  // when true, prefer half-float (16-bit) for volume textures when the scalar range fits within [−65504, 65504]; covers native float and integer types
   // Enables a precomputed RGBA8Unorm normal texture to replace 6 gradient
@@ -690,6 +691,7 @@ private:
 
   // Near-plane clipping
   bool IsCameraInside(vtkRenderer* ren, vtkVolume* vol);
+  bool IsCameraFarClipped(vtkRenderer* ren, vtkVolume* vol);
   bool CameraWasInsideInLastUpdate = false;
 
   // Clipping planes — up to 8 arbitrary clipping planes

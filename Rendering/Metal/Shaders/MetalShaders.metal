@@ -2887,6 +2887,7 @@ constant bool fc_gradNearest [[function_constant(45)]];
 // SetupVolumeRay specializations for fixed per-fragment overhead (§17 SD4 30% vs 8%): depth/cameraInside dead-strip
 constant bool fc_useDepthTexture [[function_constant(46)]];
 constant bool fc_useCameraInside [[function_constant(47)]];
+constant bool fc_useCameraFarClip [[function_constant(51)]];
 // Dense coarse bypass for per-batch minMax preamble (§17 20*2+1): dense volumes skip R8 fetches
 constant bool fc_dense [[function_constant(48)]];
 // Volume scalar nearest for coarse SD4 4x stride (§17 world stride): 1 vs 8 texels, -10% thr 2.02
@@ -3080,7 +3081,8 @@ struct VolumeMapperUniforms {
   // intersects the box, so setupVolumeRay clamps the entry to this plane.
   // Origin and normal are in [0,1] normalized volume space.
   float useCameraInsideNearClip;
-  float _padNearClip[3];
+  float useCameraFarClip;
+  float _padNearClip[2];
   float4 cameraInsideNearPlaneOrigin;
   float4 cameraInsideNearPlaneNormal;
   // OpenGL proxy-box parity: the camera-OUTSIDE proxy box is uploaded in
@@ -4040,7 +4042,8 @@ inline RaySetup setupVolumeRay(
 
     float2 t = intersectBox(cameraPos, rayDir, blockMinGlobal, blockMaxGlobal);
     float tStart = max(t.x, 0.0);
-    if (tStart >= t.y) return s;
+    float tEnd = t.y;
+    if (tStart >= tEnd) return s;
 
     // Camera-inside near-plane clip (OpenGL parity): OpenGL clips the proxy box
     // against the camera near plane (pushed in by a precision offset) and starts
@@ -4056,14 +4059,23 @@ inline RaySetup setupVolumeRay(
             float tNear = dot(volumeUniforms.cameraInsideNearPlaneOrigin.xyz - cameraPos,
                 volumeUniforms.cameraInsideNearPlaneNormal.xyz) / denom;
             tStart = max(tStart, tNear);
-            if (tStart >= t.y) return s;
+            if (tStart >= tEnd) return s;
         }
     }
 
+    if (fc_useCameraFarClip && volumeUniforms.useCameraFarClip > 0.5) {
+        float2 ndc = (screenPos / viewportSize) * 2.0 - 1.0;
+        float4 farLocal4 = volumeUniforms.ndcToVolume * float4(ndc.x, -ndc.y, 1.0, 1.0);
+        float3 farLocal = farLocal4.xyz / farLocal4.w;
+        float tFar = dot(farLocal - cameraPos, rayDir);
+        tEnd = min(tEnd, tFar);
+        if (tEnd <= tStart) return s;
+    }
+
     s.entryPoint = cameraPos + rayDir * tStart;
-    s.exitPoint = cameraPos + rayDir * t.y;
+    s.exitPoint = cameraPos + rayDir * tEnd;
     s.totalDist = length(s.exitPoint - s.entryPoint);
-    s.totalBoxT = t.y - tStart;
+    s.totalBoxT = tEnd - tStart;
 
     if (volumeUniforms.useClipping > 0.5) {
         int numClipPlanes = int(volumeUniforms.numClippingPlanes);
@@ -7635,6 +7647,18 @@ fragment VolumeFragmentOut fragment_volume_grid_traversal_main(
     if (tStart >= tEnd - 1e-8) {
         output.color = float4(0.0);
         return output;
+    }
+
+    if (fc_useCameraFarClip && volumeUniforms.useCameraFarClip > 0.5) {
+        float2 ndc = (in.position.xy / volumeUniforms.viewportSize) * 2.0 - 1.0;
+        float4 farLocal4 = volumeUniforms.ndcToVolume * float4(ndc.x, -ndc.y, 1.0, 1.0);
+        float3 farLocal = farLocal4.xyz / farLocal4.w;
+        float tFar = dot(farLocal - rayOrigin, rayDir);
+        tEnd = min(tEnd, tFar);
+        if (tStart >= tEnd - 1e-8) {
+            output.color = float4(0.0);
+            return output;
+        }
     }
 
     // Apply clipping planes

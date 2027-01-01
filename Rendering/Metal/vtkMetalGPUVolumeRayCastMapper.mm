@@ -230,7 +230,8 @@ struct VolumeMapperUniforms
   // march there. setupVolumeRay clamps the ray entry to this plane (origin and
   // normal in [0,1] normalized volume space).
   float UseCameraInsideNearClip;   // 1664
-  float _padNearClip[3];           // 1668..1679
+  float UseCameraFarClip;          // 1668
+  float _padNearClip[2];           // 1672..1679
   float CameraInsideNearPlaneOrigin[4]; // 1680..1695
   float CameraInsideNearPlaneNormal[4]; // 1696..1711
   // OpenGL proxy-box parity: the camera-OUTSIDE proxy box is uploaded in
@@ -326,6 +327,7 @@ static_assert(offsetof(VolumeMapperUniforms, SelectionPropId) == 1472, "");
 static_assert(offsetof(VolumeMapperUniforms, UseRectilinear) == 1600, "");
 static_assert(offsetof(VolumeMapperUniforms, RectCoordsBias) == 1648, "");
 static_assert(offsetof(VolumeMapperUniforms, UseCameraInsideNearClip) == 1664, "");
+static_assert(offsetof(VolumeMapperUniforms, UseCameraFarClip) == 1668, "");
 static_assert(offsetof(VolumeMapperUniforms, CameraInsideNearPlaneOrigin) == 1680, "");
 static_assert(offsetof(VolumeMapperUniforms, CameraInsideNearPlaneNormal) == 1696, "");
 static_assert(offsetof(VolumeMapperUniforms, UseDataSpaceBoxVertices) == 1712, "");
@@ -7319,35 +7321,26 @@ bool vtkMetalGPUVolumeRayCastMapper::UpdateMinMaxTexture(
 }
 
 
-//------------------------------------------------------------------------------
-bool vtkMetalGPUVolumeRayCastMapper::IsCameraInside(
-  vtkRenderer* ren, vtkVolume* vol)
+static void TransformVolumeBoundsCornersToWorld(
+  const double bounds[6], vtkVolume* vol, double worldGeometry[24])
 {
   vtkNew<vtkMatrix4x4> dataToWorld;
   vol->GetModelToWorldMatrix(dataToWorld);
 
-  vtkCamera* cam = ren->GetActiveCamera();
-
-  double planes[24];
-  cam->GetFrustumPlanes(ren->GetTiledAspectRatio(), planes);
-
-  // Transform 8 bounding-box corners from data-space to world-space
   double geometry[24] = {
-    this->ModelBounds[0], this->ModelBounds[2], this->ModelBounds[4],
-    this->ModelBounds[1], this->ModelBounds[2], this->ModelBounds[4],
-    this->ModelBounds[1], this->ModelBounds[3], this->ModelBounds[4],
-    this->ModelBounds[0], this->ModelBounds[3], this->ModelBounds[4],
-    this->ModelBounds[0], this->ModelBounds[2], this->ModelBounds[5],
-    this->ModelBounds[1], this->ModelBounds[2], this->ModelBounds[5],
-    this->ModelBounds[1], this->ModelBounds[3], this->ModelBounds[5],
-    this->ModelBounds[0], this->ModelBounds[3], this->ModelBounds[5],
+    bounds[0], bounds[2], bounds[4],
+    bounds[1], bounds[2], bounds[4],
+    bounds[1], bounds[3], bounds[4],
+    bounds[0], bounds[3], bounds[4],
+    bounds[0], bounds[2], bounds[5],
+    bounds[1], bounds[2], bounds[5],
+    bounds[1], bounds[3], bounds[5],
+    bounds[0], bounds[3], bounds[5],
   };
 
   double in[4];
   in[3] = 1.0;
   double out[4];
-  double worldGeometry[24];
-
   for (int i = 0; i < 8; ++i)
   {
     in[0] = geometry[i * 3];
@@ -7358,6 +7351,19 @@ bool vtkMetalGPUVolumeRayCastMapper::IsCameraInside(
     worldGeometry[i * 3 + 1] = out[1] / out[3];
     worldGeometry[i * 3 + 2] = out[2] / out[3];
   }
+}
+
+//------------------------------------------------------------------------------
+bool vtkMetalGPUVolumeRayCastMapper::IsCameraInside(
+  vtkRenderer* ren, vtkVolume* vol)
+{
+  vtkCamera* cam = ren->GetActiveCamera();
+
+  double planes[24];
+  cam->GetFrustumPlanes(ren->GetTiledAspectRatio(), planes);
+
+  double worldGeometry[24];
+  TransformVolumeBoundsCornersToWorld(this->ModelBounds, vol, worldGeometry);
 
   // Test if near frustum plane (index 4*4=16) intersects the bounding box
   // Returns true if some corners are on positive side and some on negative side
@@ -7387,6 +7393,32 @@ bool vtkMetalGPUVolumeRayCastMapper::IsCameraInside(
   }
 
   return hasZero || (hasNegative && hasPositive);
+}
+
+//------------------------------------------------------------------------------
+bool vtkMetalGPUVolumeRayCastMapper::IsCameraFarClipped(
+  vtkRenderer* ren, vtkVolume* vol)
+{
+  vtkCamera* cam = ren->GetActiveCamera();
+
+  double planes[24];
+  cam->GetFrustumPlanes(ren->GetTiledAspectRatio(), planes);
+
+  double worldGeometry[24];
+  TransformVolumeBoundsCornersToWorld(this->ModelBounds, vol, worldGeometry);
+
+  for (int i = 0; i < 8; ++i)
+  {
+    double val = planes[5 * 4] * worldGeometry[i * 3] +
+      planes[5 * 4 + 1] * worldGeometry[i * 3 + 1] +
+      planes[5 * 4 + 2] * worldGeometry[i * 3 + 2] +
+      planes[5 * 4 + 3];
+    if (val <= 0.0)
+    {
+      return true;
+    }
+  }
+  return false;
 }
 
 //------------------------------------------------------------------------------
@@ -8147,6 +8179,7 @@ void* vtkMetalGPUVolumeRayCastMapper::GetOrCreateVolumePipeline(
   const int cameraOv = VolumeEnvTriState("VTK_METAL_TEST_CAMERA_INSIDE");
   const bool depthKey = (depthOv >= 0) ? (depthOv != 0) : this->DepthKeyActive;
   const bool cameraKey = (cameraOv >= 0) ? (cameraOv != 0) : this->CameraKeyActive;
+  const bool cameraFarClipKey = this->CameraFarClipKeyActive;
   // Segment-consume gate. Only the RTT-family binders wire up the segment
   // buffer/texture slots, so the PSO key bit and the fc_segHop function
   // constant must both be scoped to exactly these types (otherwise a
@@ -8192,6 +8225,7 @@ void* vtkMetalGPUVolumeRayCastMapper::GetOrCreateVolumePipeline(
       (cameraKey ? (1u<<17) : 0u) |
       ((this->GetDenseBypassActive()) ? (1u<<18) : 0u) |
       ((std::getenv("VTK_METAL_TEST_VOLUME_NEAREST") != nullptr) ? (1u<<19) : 0u) |
+      (cameraFarClipKey ? (1u<<20) : 0u) |
       // w1-lean preamble decoupled from dispatch width (§26.10, default-ON §29;
       // VTK_METAL_TEST_W1PRE=0 opts out)
       (VolumeW1PreambleWanted() ? (1u<<21) : 0u) |
@@ -8411,6 +8445,8 @@ void* vtkMetalGPUVolumeRayCastMapper::GetOrCreateVolumePipeline(
     [constants setConstantValue:&useDepthTexture type:MTLDataTypeBool withName:@"fc_useDepthTexture"];
     BOOL useCameraInside = cameraKey ? YES : NO;
     [constants setConstantValue:&useCameraInside type:MTLDataTypeBool withName:@"fc_useCameraInside"];
+    BOOL useCameraFarClip = cameraFarClipKey ? YES : NO;
+    [constants setConstantValue:&useCameraFarClip type:MTLDataTypeBool withName:@"fc_useCameraFarClip"];
     BOOL dense = this->GetDenseBypassActive() ? YES : NO;
     [constants setConstantValue:&dense type:MTLDataTypeBool withName:@"fc_dense"];
     BOOL volumeNearestCoarse = (std::getenv("VTK_METAL_TEST_VOLUME_NEAREST") != nullptr) ? YES : NO;
@@ -9554,6 +9590,8 @@ void vtkMetalGPUVolumeRayCastMapper::GPURender(vtkRenderer* ren, vtkVolume* vol)
   // derive from these members, so key/fc/uniforms agree within a frame.
   this->CameraKeyActive = this->IsCameraInside(ren, vol);
   uniforms.UseCameraInsideNearClip = this->CameraKeyActive ? 1.0f : 0.0f;
+  this->CameraFarClipKeyActive = this->IsCameraFarClipped(ren, vol);
+  uniforms.UseCameraFarClip = this->CameraFarClipKeyActive ? 1.0f : 0.0f;
   uniforms.UseDataSpaceBoxVertices =
     (uniforms.UseCameraInsideNearClip > 0.5f) ? 0.0f : 1.0f;
   uniforms.CameraInsideNearPlaneOrigin[3] = 1.0f;

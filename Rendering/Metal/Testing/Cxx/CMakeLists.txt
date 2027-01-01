@@ -39,3 +39,15 @@ add_test(
 set_tests_properties(VTK::RenderingMetalCxx-TestMetalGLVisualComparison
   PROPERTIES
     LABELS "${_vtk_build_test_labels}")
+
+foreach(_far_clip_scene VolumeFarClipMIP VolumeFarClipSlab VolumeFarClipBeyond)
+  add_test(
+    NAME VTK::RenderingMetalCxx-TestMetalVolumeFarClip-${_far_clip_scene}
+    COMMAND "$<TARGET_FILE:vtkMetalGLVisualComparison>"
+            "--scene" "${_far_clip_scene}" "--threshold" "0.02"
+            "--out" "${_vtk_build_TEST_OUTPUT_DIRECTORY}/visual_compare_${_far_clip_scene}")
+  set_tests_properties(
+    VTK::RenderingMetalCxx-TestMetalVolumeFarClip-${_far_clip_scene}
+    PROPERTIES
+      LABELS "${_vtk_build_test_labels}")
+endforeach()

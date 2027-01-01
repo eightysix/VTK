@@ -169,6 +169,15 @@ const SceneSpec kScenes[] = {
   { "ImageSliceMapper", vtkMetalScenes::BuildImageSliceMapperScene, 300, 300 },
   { "Texture", vtkMetalScenes::BuildTextureScene, 600, 300 },
   { "VolumeRayCast", vtkMetalScenes::BuildVolumeScene, 400, 400 },
+  { "VolumeFarClipMIP", [](vtkRenderer* r, vtkMetalScenes::BackendKind b) {
+      vtkMetalScenes::BuildVolumeFarClipScene(r, b, 1, false, 0);
+    }, 400, 400 },
+  { "VolumeFarClipSlab", [](vtkRenderer* r, vtkMetalScenes::BackendKind b) {
+      vtkMetalScenes::BuildVolumeFarClipScene(r, b, 3, true, 1);
+    }, 400, 400 },
+  { "VolumeFarClipBeyond", [](vtkRenderer* r, vtkMetalScenes::BackendKind b) {
+      vtkMetalScenes::BuildVolumeFarClipScene(r, b, 0, false, 2);
+    }, 400, 400 },
   { "DICOMVolume", vtkMetalScenes::BuildDICOMVolumeScene, 400, 400 },
   { "NIFTIVolume", vtkMetalScenes::BuildNIFTIVolumeScene, 400, 400 },
   { "SynthVolume", vtkMetalScenes::BuildSynthVolumeScene, 400, 400 },

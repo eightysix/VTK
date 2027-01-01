@@ -1089,6 +1089,111 @@ inline void BuildVolumeSceneSized(vtkRenderer* renderer, BackendKind b, int dim)
   renderer->GetActiveCamera()->Azimuth(-60);
 }
 
+inline void BuildVolumeFarClipScene(
+  vtkRenderer* renderer, BackendKind b, int blendMode, bool parallel, int clipKind)
+{
+  vtkNew<vtkRTAnalyticSource> source;
+  source->SetWholeExtent(0, 32, 0, 32, 0, 32);
+  source->SetCenter(16, 16, 16);
+
+  vtkNew<vtkColorTransferFunction> color;
+  color->AddRGBPoint(0.0, 0.0, 0.1, 0.4);
+  color->AddRGBPoint(0.35, 0.2, 0.9, 0.5);
+  color->AddRGBPoint(0.7, 1.0, 0.8, 0.1);
+  color->AddRGBPoint(1.0, 1.0, 0.2, 0.2);
+
+  vtkNew<vtkPiecewiseFunction> opacity;
+  opacity->AddPoint(0.0, 0.0);
+  opacity->AddPoint(0.3, 0.08);
+  opacity->AddPoint(0.7, 0.35);
+  opacity->AddPoint(1.0, 0.9);
+
+  vtkNew<vtkVolumeProperty> property;
+  property->SetColor(color);
+  property->SetScalarOpacity(opacity);
+  property->ShadeOff();
+
+  vtkSmartPointer<vtkGPUVolumeRayCastMapper> mapper = NewVolumeMapper(b);
+  mapper->SetInputConnection(source->GetOutputPort());
+  if (blendMode == 1)
+  {
+    mapper->SetBlendModeToMaximumIntensity();
+  }
+  else if (blendMode == 2)
+  {
+    mapper->SetBlendModeToMinimumIntensity();
+  }
+  else if (blendMode == 3)
+  {
+    mapper->SetBlendModeToAverageIntensity();
+  }
+  else if (blendMode == 4)
+  {
+    mapper->SetBlendModeToAdditive();
+  }
+  else
+  {
+    mapper->SetBlendModeToComposite();
+  }
+  mapper->UseJitteringOff();
+  mapper->AutoAdjustSampleDistancesOff();
+  mapper->SetSampleDistance(0.5);
+  mapper->SetImageSampleDistance(1.0);
+  if (b == BackendKind::Metal)
+  {
+    if (auto* metal = vtkMetalGPUVolumeRayCastMapper::SafeDownCast(mapper))
+    {
+      metal->SetUseGPUMinMax(TempMinMax());
+      metal->SetUseMinMaxAcceleration(TempMinMaxAccel());
+    }
+  }
+
+  vtkNew<vtkVolume> volume;
+  volume->SetMapper(mapper);
+  volume->SetProperty(property);
+  volume->SetScale(1.0, 1.4, 0.8);
+  renderer->AddVolume(volume);
+
+  vtkSmartPointer<vtkCamera> camera = NewCamera(b);
+  renderer->SetActiveCamera(camera);
+  if (parallel)
+  {
+    camera->ParallelProjectionOn();
+  }
+  renderer->ResetCamera();
+  camera->Elevation(25);
+  camera->Azimuth(35);
+
+  double bounds[6];
+  volume->GetBounds(bounds);
+  double radius = 0.5 * std::sqrt(
+    (bounds[1] - bounds[0]) * (bounds[1] - bounds[0]) +
+    (bounds[3] - bounds[2]) * (bounds[3] - bounds[2]) +
+    (bounds[5] - bounds[4]) * (bounds[5] - bounds[4]));
+  double pos[3];
+  double focal[3];
+  camera->GetPosition(pos);
+  camera->GetFocalPoint(focal);
+  double dist = std::sqrt(
+    (pos[0] - focal[0]) * (pos[0] - focal[0]) +
+    (pos[1] - focal[1]) * (pos[1] - focal[1]) +
+    (pos[2] - focal[2]) * (pos[2] - focal[2]));
+
+  double nearPlane = 0.01;
+  double farPlane = dist - 0.25 * radius;
+  if (clipKind == 1)
+  {
+    nearPlane = std::max(0.01, dist - 0.45 * radius);
+    farPlane = dist + 0.45 * radius;
+  }
+  else if (clipKind == 2)
+  {
+    nearPlane = 0.01;
+    farPlane = std::max(0.02, dist - 1.6 * radius);
+  }
+  camera->SetClippingRange(nearPlane, farPlane);
+}
+
 // ---- DICOM CT scene ---------------------------------------------------------
 
 // Replicates the DICOMVolumeViewController pipeline
