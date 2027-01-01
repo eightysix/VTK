@@ -3,6 +3,8 @@
 
 #include "vtkMetalProfiler.h"
 
+#if defined(VTK_METAL_PROFILE_ENABLED)
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -238,3 +240,5 @@ void vtkMetalProfilerReset()
 }
 
 VTK_ABI_NAMESPACE_END
+
+#endif

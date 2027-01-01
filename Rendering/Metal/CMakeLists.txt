@@ -31,9 +31,13 @@ set(sources)
 # Standalone headers (not matching a .mm source)
 list(APPEND headers vtkMetalPickTypes.h)
 
-# Lightweight env-gated Metal render profiler (no VTK class instance)
+# Lightweight env-gated Metal render profiler (no VTK class instance).
+# Instrumentation compiles to nothing unless VTK_METAL_ENABLE_PROFILE is ON.
+option(VTK_METAL_ENABLE_PROFILE "Compile per-frame Metal render profiler instrumentation" OFF)
 list(APPEND headers vtkMetalProfiler.h)
-list(APPEND sources vtkMetalProfiler.mm)
+if(VTK_METAL_ENABLE_PROFILE)
+  list(APPEND sources vtkMetalProfiler.mm)
+endif()
 
 # All Metal sources use .mm (Objective-C++) for Metal API access
 foreach(class IN LISTS classes)
@@ -173,6 +177,9 @@ if(VTK_METAL_ENABLE_COLOR_READBACK)
 endif()
 if(VTK_METAL_ENABLE_OFFSCREEN_TARGET)
   list(APPEND _vtk_metal_definitions VTK_METAL_ENABLE_OFFSCREEN_TARGET)
+endif()
+if(VTK_METAL_ENABLE_PROFILE)
+  list(APPEND _vtk_metal_definitions VTK_METAL_PROFILE_ENABLED)
 endif()
 if(_vtk_metal_definitions)
   target_compile_definitions(vtkRenderingMetal PRIVATE ${_vtk_metal_definitions})

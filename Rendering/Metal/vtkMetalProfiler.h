@@ -3,9 +3,11 @@
 /**
  * @brief Lightweight env-gated Metal render profiler.
  *
- * Enabled only when the VTK_METAL_PROFILE environment variable is set to a
- * non-empty value other than "0". When disabled every entry point is a cheap
- * no-op so the default render path is unaffected.
+ * Instrumentation is compiled in only with -DVTK_METAL_ENABLE_PROFILE=ON
+ * (defines VTK_METAL_PROFILE_ENABLED) and is a runtime no-op unless the
+ * VTK_METAL_PROFILE environment variable is set to a non-empty value other
+ * than "0". Without the build option every entry point is an empty inline
+ * and all call sites vanish; the release render path carries zero code.
  */
 
 #ifndef vtkMetalProfiler_h
@@ -82,6 +84,8 @@ enum vtkMetalProfileCounter
   VTK_METAL_COUNTER_COUNT
 };
 
+#if defined(VTK_METAL_PROFILE_ENABLED)
+
 VTKRENDERINGMETAL_EXPORT bool vtkMetalProfilerIsEnabled();
 VTKRENDERINGMETAL_EXPORT void vtkMetalProfilerAddCounter(int counter, uint64_t amount);
 VTKRENDERINGMETAL_EXPORT void vtkMetalProfilerEvent(const char* name);
@@ -107,6 +111,28 @@ private:
   int Phase = 0;
   bool Active = false;
 };
+
+#else
+
+// Instrumentation not compiled in: every entry point is an empty inline so the
+// optimizer removes all call sites. Zero code, zero symbols, zero overhead.
+inline bool vtkMetalProfilerIsEnabled() { return false; }
+inline void vtkMetalProfilerAddCounter(int, uint64_t) {}
+inline void vtkMetalProfilerEvent(const char*) {}
+inline const char* vtkMetalProfilerReportJSON()
+{
+  return "{\"enabled\":false,\"phases\":{},\"counters\":{}}";
+}
+inline void vtkMetalProfilerReset() {}
+
+class vtkMetalProfileScope
+{
+public:
+  explicit vtkMetalProfileScope(int) {}
+  void Stop() {}
+};
+
+#endif
 
 VTK_ABI_NAMESPACE_END
 
