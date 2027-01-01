@@ -6,6 +6,7 @@
 #include "vtkObjectFactory.h"
 
 #import <UIKit/UIKit.h>
+#import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 
 @interface vtkIOSMetalView : UIView
@@ -33,7 +34,9 @@ vtkIOSMetalRenderWindow::~vtkIOSMetalRenderWindow()
     [this->ViewId removeFromSuperview];
     [this->ViewId release];
     this->ViewId = nullptr;
-    this->MetalLayer = nullptr;
+    // MetalLayer holds a retained reference to the view's layer (see
+    // GetViewId), released by vtkMetalRenderWindow::Finalize() from the base
+    // destructor. Do not clear it here or the retain would leak.
   }
 }
 
@@ -50,23 +53,37 @@ UIView* vtkIOSMetalRenderWindow::GetViewId()
   // Create the view on first access
   if (!this->ViewId)
   {
+    if (!this->Initialized)
+    {
+      this->Initialize();
+    }
+
     CGFloat scale = [UIScreen mainScreen].nativeScale;
-    CGFloat w = (this->Size[0] > 0) ? this->Size[0] / scale : 300;
-    CGFloat h = (this->Size[1] > 0) ? this->Size[1] / scale : 300;
-    CGRect frame = CGRectMake(0, 0, w, h);
+    const CGFloat pixelW = (this->Size[0] > 0) ? this->Size[0] : 300 * scale;
+    const CGFloat pixelH = (this->Size[1] > 0) ? this->Size[1] : 300 * scale;
+    CGRect frame = CGRectMake(0, 0, pixelW / scale, pixelH / scale);
     vtkIOSMetalView* view = [[vtkIOSMetalView alloc] initWithFrame:frame];
     [view setOpaque:YES];
-    this->ViewId = view;
 
     CAMetalLayer* metalLayer = (CAMetalLayer*)[view layer];
+    metalLayer.device = (id<MTLDevice>)this->MetalDevice;
     metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     metalLayer.contentsScale = scale;
+    metalLayer.drawableSize = CGSizeMake(pixelW, pixelH);
+    metalLayer.opaque = YES;
 #ifdef VTK_METAL_ENABLE_COLOR_READBACK
     metalLayer.framebufferOnly = NO;
 #else
     metalLayer.framebufferOnly = YES;
 #endif
-    this->MetalLayer = (void*)metalLayer;
+    if (this->MetalLayer && this->MetalLayer != (void*)metalLayer)
+    {
+      [(id)this->MetalLayer release];
+    }
+    // vtkMetalRenderWindow::Finalize() releases MetalLayer, so retain the
+    // view-owned layer to keep ownership balanced.
+    this->MetalLayer = (void*)[metalLayer retain];
+    this->ViewId = view;
   }
   return this->ViewId;
 }

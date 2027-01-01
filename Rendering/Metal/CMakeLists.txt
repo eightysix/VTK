@@ -149,18 +149,29 @@ vtk_module_add_module(
   SOURCES ${sources} ${vtk_object_factory_source}
   PRIVATE_HEADERS ${vtk_object_factory_header})
 
-# Color read-back (GetPixelData / image-baseline regression tests) requires the
-# CAMetalLayer drawable to be blittable (framebufferOnly=NO) and copies the
-# whole frame into a shared texture every render. Keep that overhead out of
-# production builds by compiling it in only when the test suites are enabled.
-# The offscreen render target is likewise test-only: it lets the benchmark
-# harness render into a private texture instead of a CAMetalLayer drawable (whose
-# nextDrawable is paced to the display refresh cadence on recent macOS), so the
-# Metal timing is not throttled by the compositor.
+# Color read-back (GetPixelData / image-baseline regression tests / snapshots)
+# requires the CAMetalLayer drawable to be blittable (framebufferOnly=NO) and
+# copies the whole frame into a shared texture when ColorReadbackEnabled is on
+# (applications can toggle that per capture; live rendering can leave it off).
+# The offscreen render target lets captures/benchmarks render into a private
+# texture instead of a CAMetalLayer drawable (whose nextDrawable is paced to
+# the display refresh cadence on recent macOS). Both are optional in production
+# and always enabled for the module test suites.
+option(VTK_METAL_ENABLE_COLOR_READBACK "Compile Metal color read-back support" OFF)
+option(VTK_METAL_ENABLE_OFFSCREEN_TARGET "Compile Metal offscreen render target support" OFF)
 if(VTK_BUILD_TESTING)
-  target_compile_definitions(vtkRenderingMetal PRIVATE
-    VTK_METAL_ENABLE_COLOR_READBACK
-    VTK_METAL_ENABLE_OFFSCREEN_TARGET)
+  set(VTK_METAL_ENABLE_COLOR_READBACK ON)
+  set(VTK_METAL_ENABLE_OFFSCREEN_TARGET ON)
+endif()
+set(_vtk_metal_definitions)
+if(VTK_METAL_ENABLE_COLOR_READBACK)
+  list(APPEND _vtk_metal_definitions VTK_METAL_ENABLE_COLOR_READBACK)
+endif()
+if(VTK_METAL_ENABLE_OFFSCREEN_TARGET)
+  list(APPEND _vtk_metal_definitions VTK_METAL_ENABLE_OFFSCREEN_TARGET)
+endif()
+if(_vtk_metal_definitions)
+  target_compile_definitions(vtkRenderingMetal PRIVATE ${_vtk_metal_definitions})
 endif()
 
 # Link Metal framework

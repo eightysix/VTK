@@ -4108,6 +4108,8 @@ void vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::RenderSingleInput(
 
     // INVESTIGATION (temporary): dump the bound TF textures so the harness
     // can reproduce the exact tables. Revert before landing.
+    // GLES has no glGetTexImage / desktop texture-level queries.
+#ifndef GL_ES_VERSION_3_0
     static bool dbgTfDumped = false;
     if (!dbgTfDumped && std::getenv("VTK_METAL_TEST_DUMP_UNIFORMS"))
     {
@@ -4139,6 +4141,7 @@ void vtkOpenGLGPUVolumeRayCastMapper::vtkInternal::RenderSingleInput(
       }
       rgbTab->Deactivate();
     }
+#endif
 
     // INVESTIGATION (temporary): dump the volume pass framebuffer so the
     // app's real iteration image can be compared with the harness. Revert

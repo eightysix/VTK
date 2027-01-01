@@ -39,13 +39,38 @@ CMAKE_CMD=(cmake -S "${SCRIPT_DIR}" -B "${BUILD_DIR}" -GNinja \
     -DBUILD_SHARED_LIBS:BOOL=OFF \
     -DVTK_BUILD_EXAMPLES:BOOL=OFF \
     -DBUILD_TESTING:BOOL=OFF \
+    -DVTK_BUILD_TESTING:STRING=OFF \
     -DVTK_ENABLE_WRAPPING:BOOL=OFF \
+    -DVTK_ENABLE_REMOTE_MODULES:BOOL=ON \
+    -DVTK_FORBID_DOWNLOADS:BOOL=ON \
+    -DVTK_GROUP_ENABLE_Rendering:STRING=DONT_WANT \
+    -DVTK_GROUP_ENABLE_StandAlone:STRING=DONT_WANT \
+    -DVTK_GROUP_ENABLE_Imaging:STRING=DONT_WANT \
+    -DVTK_GROUP_ENABLE_MPI:STRING=DONT_WANT \
+    -DVTK_GROUP_ENABLE_Views:STRING=DONT_WANT \
+    -DVTK_GROUP_ENABLE_Qt:STRING=DONT_WANT \
+    -DVTK_GROUP_ENABLE_Web:STRING=DONT_WANT \
     -DVTK_MODULE_ENABLE_VTK_RenderingLICOpenGL2:STRING=DONT_WANT \
     -DVTK_MODULE_ENABLE_VTK_RenderingWebGPU:STRING=DONT_WANT \
     -DVTK_MODULE_ENABLE_VTK_RenderingMetal:STRING=YES \
+    -DVTK_MODULE_ENABLE_VTK_RenderingOpenGL2:STRING=YES \
+    -DVTK_MODULE_ENABLE_VTK_RenderingVolumeOpenGL2:STRING=YES \
+    -DVTK_MODULE_ENABLE_VTK_RenderingImage:STRING=YES \
+    -DVTK_MODULE_ENABLE_VTK_RenderingUI:STRING=YES \
+    -DVTK_MODULE_ENABLE_VTK_RenderingCore:STRING=YES \
+    -DVTK_MODULE_ENABLE_VTK_RenderingVolume:STRING=YES \
+    -DVTK_MODULE_ENABLE_VTK_InteractionStyle:STRING=YES \
+    -DVTK_MODULE_ENABLE_VTK_ImagingCore:STRING=YES \
+    -DVTK_MODULE_ENABLE_VTK_ImagingMath:STRING=YES \
+    -DVTK_MODULE_ENABLE_VTK_IOImage:STRING=YES \
+    -DVTK_MODULE_ENABLE_VTK_FiltersCore:STRING=YES \
+    -DVTK_MODULE_ENABLE_VTK_DICOM:STRING=YES \
+    -DUSE_GDCM:BOOL=ON \
+    -DUSE_ITK_GDCM:BOOL=OFF \
+    -DGDCM_DIR:STRING="/Users/macair/Developer/Swift/Frameworks/gdcm/lib/gdcm-3.0" \
+    -DVTK_METAL_ENABLE_COLOR_READBACK:BOOL=ON \
+    -DVTK_METAL_ENABLE_OFFSCREEN_TARGET:BOOL=ON \
     -DAPPLE_IOS:BOOL=ON \
-    -DHAVE_GETENTROPY:BOOL=OFF \
-    -DVTK_MODULE_ENABLE_VTK_vtkDICOM:STRING=YES \
     -DCMAKE_INSTALL_PREFIX:PATH="${BUILD_DIR}/install" \
     -DCMAKE_EXPORT_COMPILE_COMMANDS:BOOL=ON)
 
@@ -70,6 +95,20 @@ if [ -z "${VTK_INCLUDE_DIR}" ]; then
   exit 1
 fi
 cp -r "${VTK_INCLUDE_DIR}/" "${FRAMEWORK_DIR}/Headers/"
+
+# Install the generated object-factory headers (VTK marks them PRIVATE_HEADERS,
+# so cmake --install omits them). The app registers the selected backend's
+# factory explicitly at launch, so it needs the declarations in its includes.
+for _factory_header in \
+  "${BUILD_DIR}/Rendering/Metal/vtkRenderingMetalObjectFactory.h" \
+  "${BUILD_DIR}/Rendering/OpenGL2/vtkRenderingOpenGL2ObjectFactory.h" \
+  "${BUILD_DIR}/Rendering/VolumeOpenGL2/vtkRenderingVolumeOpenGL2ObjectFactory.h"; do
+  if [ -f "${_factory_header}" ]; then
+    cp "${_factory_header}" "${FRAMEWORK_DIR}/Headers/"
+  else
+    echo "Warning: missing generated factory header ${_factory_header}"
+  fi
+done
 
 echo "Step 5a: Merging static libraries..."
 LIBTOOL_INPUT=$(find "${BUILD_DIR}/install/lib" -name "*.a" | tr '\n' ' ')

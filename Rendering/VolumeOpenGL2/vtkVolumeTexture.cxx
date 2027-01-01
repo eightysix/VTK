@@ -369,6 +369,8 @@ bool vtkVolumeTexture::LoadTexture(int interpolation, VolumeBlock* volBlock)
 
     // INVESTIGATION (temporary): one-time dump of the actual volume texture
     // format used at runtime. Revert before landing.
+    // GLES has no desktop glGetTexLevelParameteriv pname set.
+#ifndef GL_ES_VERSION_3_0
     static bool dbgVolTexPrinted = false;
     if (!dbgVolTexPrinted && std::getenv("VTK_METAL_TEST_DUMP_VOLTEX"))
     {
@@ -390,6 +392,7 @@ bool vtkVolumeTexture::LoadTexture(int interpolation, VolumeBlock* volBlock)
         reqFmt, ifmt, w, h, d, scalarType, redbits, greenbits, alphabits);
       vtkErrorMacro(<< buf);
     }
+#endif
 
     if (useXStride)
     {
