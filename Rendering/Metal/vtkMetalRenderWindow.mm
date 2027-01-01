@@ -13,6 +13,7 @@
 #include "vtkFloatArray.h"
 #include "vtkNew.h"
 #include "vtkMetalShaders.h"
+#include "vtkMetalProfiler.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -385,9 +386,15 @@ bool vtkMetalRenderWindow::AcquireDrawable()
       return false;
     }
 
-    id<CAMetalDrawable> drawable = [layer nextDrawable];
+    id<CAMetalDrawable> drawable = nil;
+    {
+      vtkMetalProfileScope nextDrawableScope(VTK_METAL_PROFILE_NEXT_DRAWABLE);
+      vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_NEXT_DRAWABLE_CALLS, 1);
+      drawable = [layer nextDrawable];
+    }
     if (!drawable)
     {
+      vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_NEXT_DRAWABLE_NIL, 1);
       return false;
     }
     this->CurrentDrawable = (void*)drawable;

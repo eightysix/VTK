@@ -10,6 +10,7 @@
 #include "vtkMetalGPUVolumeRayCastMapper.h"
 #include "vtkMetalMRC.h"
 #include "vtkMetalShaders.h"
+#include "vtkMetalProfiler.h"
 #include "vtkObjectFactory.h"
 #include "vtkOverrideAttribute.h"
 #include "vtkImageData.h"
@@ -181,6 +182,9 @@ void vtkMetalRenderer::DeviceRender()
     return;
   }
 
+  vtkMetalProfileScope deviceRenderScope(VTK_METAL_PROFILE_DEVICE_RENDER_TOTAL);
+  vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_FRAMES, 1);
+
   // vtkRenderer::UpdateGeometry resets this counter each frame, but this
   // renderer replaces the base render loop (DeviceRender) without calling
   // UpdateGeometry. Reset it here so per-frame prop counts do not accumulate
@@ -232,6 +236,7 @@ void vtkMetalRenderer::DeviceRender()
     // resized captures.
     if (renWin->GetUseOffScreenBuffers())
     {
+      vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_OFFSCREEN_FRAMES, 1);
       colorTarget = (__bridge id<MTLTexture>)renWin->OffscreenColorTexture;
       if (!colorTarget)
       {
@@ -244,7 +249,12 @@ void vtkMetalRenderer::DeviceRender()
     else
 #endif
     {
-      if (!renWin->AcquireDrawable())
+      bool acquired = false;
+      {
+        vtkMetalProfileScope acquireScope(VTK_METAL_PROFILE_ACQUIRE_DRAWABLE);
+        acquired = renWin->AcquireDrawable();
+      }
+      if (!acquired)
       {
         return;
       }
@@ -252,8 +262,13 @@ void vtkMetalRenderer::DeviceRender()
       colorTarget = drawable.texture;
     }
 
-    id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
-    commandBuffer.label = @"VTK Metal Renderer";
+    id<MTLCommandBuffer> commandBuffer = nil;
+    {
+      vtkMetalProfileScope commandBufferScope(VTK_METAL_PROFILE_COMMAND_BUFFER_CREATE);
+      commandBuffer = [queue commandBuffer];
+      commandBuffer.label = @"VTK Metal Renderer";
+      vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_COMMAND_BUFFERS, 1);
+    }
 
     // Get the viewport rectangle. GetTiledSizeAndOrigin returns the
     // intersection of the renderer's normalized viewport with the window's
@@ -278,6 +293,7 @@ void vtkMetalRenderer::DeviceRender()
 
     // === Phase 1: Render opaque geometry ===
     {
+      vtkMetalProfileScope opaquePassSetupScope(VTK_METAL_PROFILE_OPAQUE_PASS_SETUP);
       MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
 
       double bgColor[3];
@@ -370,6 +386,9 @@ void vtkMetalRenderer::DeviceRender()
         }
       }
 
+      opaquePassSetupScope.Stop();
+      vtkMetalProfileScope opaqueEncodeScope(VTK_METAL_PROFILE_OPAQUE_ENCODE);
+      vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_OPAQUE_ENCODERS, 1);
       id<MTLRenderCommandEncoder> encoder =
         [commandBuffer renderCommandEncoderWithDescriptor:rpd];
       encoder.label = @"VTK Opaque Encoder";
@@ -778,6 +797,8 @@ void vtkMetalRenderer::DeviceRender()
     // only needed when there is no translucent geometry.
     if (msaa && msaaDepthTex && !hasTranslucent)
     {
+      vtkMetalProfileScope msaaResolveScope(VTK_METAL_PROFILE_MSAA_RESOLVE);
+      vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_MSAA_RESOLVES, 1);
       id<MTLTexture> depthTex = (__bridge id<MTLTexture>)renWin->DepthTexture;
       if (depthTex)
       {
@@ -809,6 +830,8 @@ void vtkMetalRenderer::DeviceRender()
       {
         return;
       }
+      vtkMetalProfileScope translucentEncodeScope(VTK_METAL_PROFILE_TRANSLUCENT_ENCODE);
+      vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_TRANSLUCENT_ENCODERS, 1);
 
       MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
 
@@ -950,6 +973,8 @@ void vtkMetalRenderer::DeviceRender()
     const bool hasVolumes = (this->GetVolumes()->GetNumberOfItems() > 0);
     if (!this->UseDepthPeelingForVolumes && hasVolumes)
     {
+      vtkMetalProfileScope volumeEncodeScope(VTK_METAL_PROFILE_VOLUME_ENCODE);
+      vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_VOLUME_ENCODERS, 1);
       MTLRenderPassDescriptor* rpd =
         [MTLRenderPassDescriptor renderPassDescriptor];
 
@@ -1070,6 +1095,7 @@ void vtkMetalRenderer::DeviceRender()
 
       if (needsBlit)
       {
+        vtkMetalProfileScope volumeBlitScope(VTK_METAL_PROFILE_VOLUME_BLIT);
         // Create blit pipeline if needed
         static id<MTLRenderPipelineState> blitPipeline = nil;
         if (!blitPipeline)
@@ -1201,6 +1227,7 @@ void vtkMetalRenderer::DeviceRender()
     }
     if (hasOverlayProps)
     {
+      vtkMetalProfileScope overlayPassSetupScope(VTK_METAL_PROFILE_OVERLAY_PASS_SETUP);
       MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
 
       // Loading msaaColorTex is valid here only because the opaque and
@@ -1260,6 +1287,9 @@ void vtkMetalRenderer::DeviceRender()
         }
       }
 
+      overlayPassSetupScope.Stop();
+      vtkMetalProfileScope overlayEncodeScope(VTK_METAL_PROFILE_OVERLAY_ENCODE);
+      vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_OVERLAY_ENCODERS, 1);
       id<MTLRenderCommandEncoder> encoder =
         [commandBuffer renderCommandEncoderWithDescriptor:rpd];
       encoder.label = @"VTK Overlay Encoder";
@@ -1308,6 +1338,7 @@ void vtkMetalRenderer::DeviceRender()
         depthCopyTex && depthTex && renWin->GetDepthReadbackEnabled();
       if (copyColor || copyDepth)
       {
+        vtkMetalProfileScope readbackBlitScope(VTK_METAL_PROFILE_READBACK_BLIT);
         id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
         blit.label = @"VTK Readback Copy";
         if (copyColor)
@@ -1358,10 +1389,16 @@ void vtkMetalRenderer::DeviceRender()
         stereoType == VTK_STEREO_SPLITVIEWPORT_HORIZONTAL);
     if (drawable && lastRenderer && !compositeWriteBack && !renWin->GetDrawablePresented())
     {
+      vtkMetalProfileScope presentScope(VTK_METAL_PROFILE_PRESENT);
+      vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_PRESENTS, 1);
       [commandBuffer presentDrawable:drawable];
       renWin->MarkDrawablePresented();
     }
-    [commandBuffer commit];
+    {
+      vtkMetalProfileScope commitScope(VTK_METAL_PROFILE_COMMIT);
+      vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_COMMITS, 1);
+      [commandBuffer commit];
+    }
 
     // Notify application of GPU completion (benchmarking etc.)
     if (renWin->RenderCompletionCallback)

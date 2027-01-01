@@ -31,6 +31,10 @@ set(sources)
 # Standalone headers (not matching a .mm source)
 list(APPEND headers vtkMetalPickTypes.h)
 
+# Lightweight env-gated Metal render profiler (no VTK class instance)
+list(APPEND headers vtkMetalProfiler.h)
+list(APPEND sources vtkMetalProfiler.mm)
+
 # All Metal sources use .mm (Objective-C++) for Metal API access
 foreach(class IN LISTS classes)
   list(APPEND sources ${class}.mm)

@@ -9,6 +9,7 @@
 #include "vtkMetalPickTypes.h"
 #include "vtkMetalCamera.h"
 #include "vtkMetalShaders.h"
+#include "vtkMetalProfiler.h"
 #include "vtkObjectFactory.h"
 #include "vtkOverrideAttribute.h"
 #include "vtkPolyData.h"
@@ -2208,6 +2209,7 @@ void vtkMetalPolyDataMapper::ReplayRenderBundle(
         break;
       case Cmd::DrawPrimitives:
       {
+        vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_BUNDLE_DRAW_COMMANDS, 1);
         const auto& p = std::get<Cmd::DrawPrimitivesParams>(cmd.params);
         if (p.instanceCount > 0)
         {
@@ -2226,6 +2228,7 @@ void vtkMetalPolyDataMapper::ReplayRenderBundle(
       }
       case Cmd::DrawIndexedPrimitives:
       {
+        vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_BUNDLE_DRAW_COMMANDS, 1);
         const auto& p = std::get<Cmd::DrawIndexedPrimitivesParams>(cmd.params);
         [encoder drawIndexedPrimitives:p.primitiveType
                             indexCount:p.indexCount
@@ -3980,6 +3983,9 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
     return;
   }
 
+  vtkMetalProfileScope renderPieceScope(VTK_METAL_PROFILE_MAPPER_RENDER_PIECE);
+  vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_MAPPER_CALLS, 1);
+
   // Cache render window for use by Ensure* methods
   this->Internals->CachedRenderWindow = renWin;
 
@@ -3995,6 +4001,8 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
   // empty, since the renderer only updates the mapper's direct input.
   if (!this->Static)
   {
+    vtkMetalProfileScope inputUpdateScope(VTK_METAL_PROFILE_MAPPER_INPUT_UPDATE);
+    vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_MAPPER_INPUT_UPDATES, 1);
     this->GetInputAlgorithm()->Update();
   }
 
@@ -4269,7 +4277,10 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
     // Keep the actor texture up to date before computing the surface feature
     // mask and scene flags: a textured actor must never take a texture-less
     // surface pipeline, including on the first frame before the texture upload.
-    this->UpdateActorTexture((void*)device, act);
+    {
+      vtkMetalProfileScope updateTextureScope(VTK_METAL_PROFILE_MAPPER_UPDATE_TEXTURE);
+      this->UpdateActorTexture((void*)device, act);
+    }
 
     // Coincident offset state must be known before the surface feature mask is
     // computed: a nonzero polygon factor/units selects the depth-writing
@@ -4364,6 +4375,8 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
     // fragments are lit identically to surfaces), so create/refresh them once
     // here rather than per-path. The enabled-light count also drives surface
     // pipeline specialization below.
+    vtkMetalProfileScope pipelineSetupScope(VTK_METAL_PROFILE_MAPPER_PIPELINE_SETUP);
+    vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_MAPPER_PIPELINE_SETUPS, 1);
     this->UpdateLightUniforms((void*)device, ren);
 
     if (needSurfacePipelines)
@@ -4452,6 +4465,8 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
         }
       }
     }
+
+    pipelineSetupScope.Stop();
 
     // Use the encoder already created by vtkMetalRenderer::DeviceRender().
     // Do NOT create a new render pass, command buffer, or drawable here.
@@ -4839,6 +4854,7 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
     // actor) renders through its own packed copy, substituted at replay time.
     if (auto* uniforms = this->Internals->GetRendererActorUniforms(ren, act))
     {
+      vtkMetalProfileScope uniformsScope(VTK_METAL_PROFILE_MAPPER_UNIFORMS);
       this->Internals->BuildUniformLayout();
       id<MTLBuffer> target = uniforms->BeginFrame(device, this->Internals->UniformRegionBytes,
         (__bridge id<MTLCommandBuffer>)renWin->GetCurrentCommandBuffer());
@@ -4934,12 +4950,22 @@ void vtkMetalPolyDataMapper::RenderPiece(vtkRenderer* ren, vtkActor* act)
 
     if (allowBundleCaching && bundleValid)
     {
+      vtkMetalProfileScope bundleReplayScope(VTK_METAL_PROFILE_MAPPER_BUNDLE_REPLAY);
+      vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_MAPPER_BUNDLE_REPLAYS, 1);
       this->ReplayRenderBundle((void*)encoder, ren, act);
     }
     else
     {
-      this->RebuildRenderBundle((void*)encoder, ren, act);
-      this->ReplayRenderBundle((void*)encoder, ren, act);
+      {
+        vtkMetalProfileScope bundleRebuildScope(VTK_METAL_PROFILE_MAPPER_BUNDLE_REBUILD);
+        vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_MAPPER_BUNDLE_REBUILDS, 1);
+        this->RebuildRenderBundle((void*)encoder, ren, act);
+      }
+      {
+        vtkMetalProfileScope bundleReplayScope(VTK_METAL_PROFILE_MAPPER_BUNDLE_REPLAY);
+        vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_MAPPER_BUNDLE_REPLAYS, 1);
+        this->ReplayRenderBundle((void*)encoder, ren, act);
+      }
 
       if (!allowBundleCaching)
       {
@@ -10094,10 +10120,12 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
     this->Internals->TextureSourceSnapshotSize == sourceSize;
   if (unchanged)
   {
+    uint64_t comparedBytes = 0;
     for (int y = 0; y < height; ++y)
     {
       const unsigned char* src =
         static_cast<const unsigned char*>(image->GetScalarPointer(xMin, yMin + y, zMin));
+      comparedBytes += sourceRowBytes;
       if (memcmp(sourceSnapshot.get() + static_cast<size_t>(y) * sourceRowBytes,
             src, sourceRowBytes) != 0)
       {
@@ -10105,6 +10133,8 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
         break;
       }
     }
+    vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_TEXTURE_COMPARE_CALLS, 1);
+    vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_TEXTURE_COMPARE_BYTES, comparedBytes);
   }
   if (unchanged)
   {
@@ -10222,6 +10252,8 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
                                 mipmapLevel:0
                                   withBytes:uploadData
                                 bytesPerRow:rowBytes];
+  vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_TEXTURE_UPLOADS, 1);
+  vtkMetalProfilerAddCounter(VTK_METAL_COUNTER_TEXTURE_UPLOAD_BYTES, rowBytes * height);
 
   if (!this->Internals->ActorSampler || this->Internals->CachedTextureWrap != wrap)
   {
