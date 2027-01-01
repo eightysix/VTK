@@ -952,6 +952,10 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
   // P5-5A: Actor texture and sampler for texture mapping
   id<MTLTexture> ActorTexture = nil;
   id<MTLSamplerState> ActorSampler = nil;
+  int ActorTextureWidth = 0;
+  int ActorTextureHeight = 0;
+  int CachedTextureWrap = -1;
+  std::vector<unsigned char> TextureUploadData;
   id<MTLTexture> DefaultTexture = nil;   // 1x1 white fallback
   id<MTLSamplerState> DefaultSampler = nil;
   vtkMTimeType CachedTextureMTime = 0;
@@ -1662,6 +1666,10 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
 
     vtkMetalMRC::ReleaseAndNil(ActorTexture);
     vtkMetalMRC::ReleaseAndNil(ActorSampler);
+    ActorTextureWidth = 0;
+    ActorTextureHeight = 0;
+    CachedTextureWrap = -1;
+    TextureUploadData.clear();
     vtkMetalMRC::ReleaseAndNil(DefaultTexture);
     vtkMetalMRC::ReleaseAndNil(DefaultSampler);
     CachedTextureMTime = 0;
@@ -9968,6 +9976,9 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
     {
       vtkMetalMRC::ReleaseAndNil(this->Internals->ActorTexture);
       vtkMetalMRC::ReleaseAndNil(this->Internals->ActorSampler);
+      this->Internals->ActorTextureWidth = 0;
+      this->Internals->ActorTextureHeight = 0;
+      this->Internals->CachedTextureWrap = -1;
       this->Internals->CachedTextureMTime = 0;
       this->Internals->InvalidateRenderBundle();
     }
@@ -9994,6 +10005,9 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
   {
     vtkMetalMRC::ReleaseAndNil(this->Internals->ActorTexture);
     vtkMetalMRC::ReleaseAndNil(this->Internals->ActorSampler);
+    this->Internals->ActorTextureWidth = 0;
+    this->Internals->ActorTextureHeight = 0;
+    this->Internals->CachedTextureWrap = -1;
     this->Internals->CachedTextureMTime = 0;
     this->Internals->InvalidateRenderBundle();
     return;
@@ -10005,6 +10019,9 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
     vtkErrorMacro(<< "vtkMetalPolyDataMapper: only unsigned char textures are currently supported");
     vtkMetalMRC::ReleaseAndNil(this->Internals->ActorTexture);
     vtkMetalMRC::ReleaseAndNil(this->Internals->ActorSampler);
+    this->Internals->ActorTextureWidth = 0;
+    this->Internals->ActorTextureHeight = 0;
+    this->Internals->CachedTextureWrap = -1;
     this->Internals->CachedTextureMTime = texMTime;
     this->Internals->InvalidateRenderBundle();
     return;
@@ -10036,6 +10053,9 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
   {
     vtkMetalMRC::ReleaseAndNil(this->Internals->ActorTexture);
     vtkMetalMRC::ReleaseAndNil(this->Internals->ActorSampler);
+    this->Internals->ActorTextureWidth = 0;
+    this->Internals->ActorTextureHeight = 0;
+    this->Internals->CachedTextureWrap = -1;
     this->Internals->CachedTextureMTime = 0;
     this->Internals->InvalidateRenderBundle();
     return;
@@ -10044,114 +10064,129 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
   // Determine pixel format — convert to RGBA8Unorm for simplicity
   MTLPixelFormat pixelFormat = MTLPixelFormatRGBA8Unorm;
 
-  // Create texture descriptor
-  MTLTextureDescriptor* texDesc = [[MTLTextureDescriptor alloc] init];
-  texDesc.textureType = MTLTextureType2D;
-  texDesc.pixelFormat = pixelFormat;
-  texDesc.width = width;
-  texDesc.height = height;
-  texDesc.mipmapLevelCount = 1;
-  texDesc.usage = MTLTextureUsageShaderRead;
-  texDesc.storageMode = MTLStorageModeShared;
-
-  id<MTLTexture> newTexture = [device newTextureWithDescriptor:texDesc];
-  vtkMetalMRC::AssignConsumed(this->Internals->ActorTexture, newTexture);
-  [texDesc release];
-  if (!this->Internals->ActorTexture)
+  if (!this->Internals->ActorTexture ||
+      this->Internals->ActorTextureWidth != width ||
+      this->Internals->ActorTextureHeight != height)
   {
-    vtkErrorMacro(<< "Failed to create Metal texture");
-    return;
+    MTLTextureDescriptor* texDesc = [[MTLTextureDescriptor alloc] init];
+    texDesc.textureType = MTLTextureType2D;
+    texDesc.pixelFormat = pixelFormat;
+    texDesc.width = width;
+    texDesc.height = height;
+    texDesc.mipmapLevelCount = 1;
+    texDesc.usage = MTLTextureUsageShaderRead;
+    texDesc.storageMode = MTLStorageModeShared;
+
+    id<MTLTexture> newTexture = [device newTextureWithDescriptor:texDesc];
+    vtkMetalMRC::AssignConsumed(this->Internals->ActorTexture, newTexture);
+    [texDesc release];
+    if (!this->Internals->ActorTexture)
+    {
+      vtkErrorMacro(<< "Failed to create Metal texture");
+      return;
+    }
+    this->Internals->ActorTextureWidth = width;
+    this->Internals->ActorTextureHeight = height;
   }
 
-  // Convert image data to RGBA8 and upload
-  std::vector<unsigned char> rgbaData(static_cast<size_t>(width) * height * 4);
-
-  int xMin = extent[0];
-  int yMin = extent[2];
-  int zMin = extent[4];
+  const int xMin = extent[0];
+  const int yMin = extent[2];
+  const int zMin = extent[4];
+  const size_t rowBytes = static_cast<size_t>(width) * 4;
+  std::vector<unsigned char>& rgbaData = this->Internals->TextureUploadData;
+  rgbaData.resize(rowBytes * static_cast<size_t>(height));
 
   for (int y = 0; y < height; ++y)
   {
-    for (int x = 0; x < width; ++x)
+    const unsigned char* src =
+      static_cast<const unsigned char*>(image->GetScalarPointer(xMin, yMin + y, zMin));
+    unsigned char* dst = rgbaData.data() + static_cast<size_t>(y) * rowBytes;
+    switch (numComponents)
     {
-      // Match vtkOpenGLTexture/vtkOpenGLPolyDataMapper: VTK image row 0 (min y)
-      // is uploaded first, so texcoord (0,0) samples the bottom row exactly as
-      // OpenGL renders it. No vertical flip.
-      unsigned char* srcPtr =
-        static_cast<unsigned char*>(image->GetScalarPointer(xMin + x, yMin + y, zMin));
-      int dstIdx = (y * width + x) * 4;
-      unsigned char* dst = rgbaData.data() + dstIdx;
-
-      switch (numComponents)
-      {
-        case 1:
-          dst[0] = dst[1] = dst[2] = srcPtr[0];
+      case 1:
+        for (int x = 0; x < width; ++x)
+        {
+          const unsigned char v = src[x];
+          dst[0] = v;
+          dst[1] = v;
+          dst[2] = v;
           dst[3] = 255;
-          break;
-        case 2:
-          dst[0] = dst[1] = dst[2] = srcPtr[0];
-          dst[3] = srcPtr[1];
-          break;
-        case 3:
-          dst[0] = srcPtr[0];
-          dst[1] = srcPtr[1];
-          dst[2] = srcPtr[2];
+          dst += 4;
+        }
+        break;
+      case 2:
+        for (int x = 0; x < width; ++x)
+        {
+          dst[0] = src[0];
+          dst[1] = src[0];
+          dst[2] = src[0];
+          dst[3] = src[1];
+          src += 2;
+          dst += 4;
+        }
+        break;
+      case 3:
+        for (int x = 0; x < width; ++x)
+        {
+          dst[0] = src[0];
+          dst[1] = src[1];
+          dst[2] = src[2];
           dst[3] = 255;
-          break;
-        case 4:
-          dst[0] = srcPtr[0];
-          dst[1] = srcPtr[1];
-          dst[2] = srcPtr[2];
-          dst[3] = srcPtr[3];
-          break;
-        default:
+          src += 3;
+          dst += 4;
+        }
+        break;
+      case 4:
+        memcpy(dst, src, rowBytes);
+        break;
+      default:
+        for (int x = 0; x < width; ++x)
+        {
           dst[0] = dst[1] = dst[2] = dst[3] = 255;
-          break;
-      }
+          dst += 4;
+        }
+        break;
     }
   }
 
-  // Upload texture data
   MTLRegion region = MTLRegionMake2D(0, 0, width, height);
   [this->Internals->ActorTexture replaceRegion:region
                                 mipmapLevel:0
                                   withBytes:rgbaData.data()
-                                bytesPerRow:width * 4];
+                                bytesPerRow:rowBytes];
 
-  // Create sampler state. Match vtkTexture's wrap mode (GL: GL_REPEAT,
-  // GL_CLAMP_TO_EDGE, GL_MIRRORED_REPEAT, or GL_CLAMP_TO_BORDER).
-  MTLSamplerDescriptor* samplerDesc = [[MTLSamplerDescriptor alloc] init];
-  MTLSamplerAddressMode addrMode = MTLSamplerAddressModeClampToEdge;
-  switch (texture->GetWrap())
+  const int wrap = texture->GetWrap();
+  if (!this->Internals->ActorSampler || this->Internals->CachedTextureWrap != wrap)
   {
-    case vtkTexture::ClampToEdge:
-      addrMode = MTLSamplerAddressModeClampToEdge;
-      break;
-    case vtkTexture::Repeat:
-      addrMode = MTLSamplerAddressModeRepeat;
-      break;
-    case vtkTexture::MirroredRepeat:
-      addrMode = MTLSamplerAddressModeMirrorRepeat;
-      break;
-    case vtkTexture::ClampToBorder:
-      // Arbitrary border colors cannot be expressed by Metal's sampler
-      // border-color presets, so clamp to edge here and let the fragment
-      // shader substitute the material border color outside [0,1] (see
-      // resolveMaterial). This also works on platforms without
-      // ClampToBorderColor support (iOS).
-      addrMode = MTLSamplerAddressModeClampToEdge;
-      break;
-    default:
-      addrMode = MTLSamplerAddressModeClampToEdge;
-      break;
+    MTLSamplerDescriptor* samplerDesc = [[MTLSamplerDescriptor alloc] init];
+    MTLSamplerAddressMode addrMode = MTLSamplerAddressModeClampToEdge;
+    switch (wrap)
+    {
+      case vtkTexture::ClampToEdge:
+        addrMode = MTLSamplerAddressModeClampToEdge;
+        break;
+      case vtkTexture::Repeat:
+        addrMode = MTLSamplerAddressModeRepeat;
+        break;
+      case vtkTexture::MirroredRepeat:
+        addrMode = MTLSamplerAddressModeMirrorRepeat;
+        break;
+      case vtkTexture::ClampToBorder:
+        addrMode = MTLSamplerAddressModeClampToEdge;
+        break;
+      default:
+        addrMode = MTLSamplerAddressModeClampToEdge;
+        break;
+    }
+    samplerDesc.sAddressMode = addrMode;
+    samplerDesc.tAddressMode = addrMode;
+    samplerDesc.minFilter = MTLSamplerMinMagFilterLinear;
+    samplerDesc.magFilter = MTLSamplerMinMagFilterLinear;
+    id<MTLSamplerState> newSampler = [device newSamplerStateWithDescriptor:samplerDesc];
+    vtkMetalMRC::AssignConsumed(this->Internals->ActorSampler, newSampler);
+    [samplerDesc release];
+    this->Internals->CachedTextureWrap = wrap;
   }
-  samplerDesc.sAddressMode = addrMode;
-  samplerDesc.tAddressMode = addrMode;
-  samplerDesc.minFilter = MTLSamplerMinMagFilterLinear;
-  samplerDesc.magFilter = MTLSamplerMinMagFilterLinear;
-  id<MTLSamplerState> newSampler = [device newSamplerStateWithDescriptor:samplerDesc];
-  vtkMetalMRC::AssignConsumed(this->Internals->ActorSampler, newSampler);
-  [samplerDesc release];
 }
 
 //------------------------------------------------------------------------------

@@ -523,18 +523,8 @@ void vtkMetalImageSliceMapper::RenderPolygon(
     return;
   }
 
-  if (textured)
-  {
-    // no-op in the Metal backend (vtkMetalTexture); keeps the input pipeline
-    // up to date for vtkMetalPolyDataMapper::UpdateActorTexture.
-    actor->GetTexture()->Render(ren);
-  }
   actor->GetMapper()->SetClippingPlanes(this->GetClippingPlanes());
   actor->GetMapper()->Render(ren, actor);
-  if (textured)
-  {
-    actor->GetTexture()->PostRender(ren);
-  }
 }
 
 //------------------------------------------------------------------------------
