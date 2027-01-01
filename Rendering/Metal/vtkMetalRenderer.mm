@@ -210,6 +210,7 @@ void vtkMetalRenderer::DeviceRender()
     // composited frame exactly once.
     id<CAMetalDrawable> drawable = nil;
     id<MTLTexture> colorTarget = nil;
+    bool directOffscreenReadback = false;
     const int frameRendererIndex = renWin->GetFrameRendererIndex();
     renWin->BumpFrameRendererIndex();
     const int totalRenderers = renWin->GetRenderers()->GetNumberOfItems();
@@ -236,6 +237,9 @@ void vtkMetalRenderer::DeviceRender()
       {
         return;
       }
+      directOffscreenReadback = renWin->GetColorReadbackEnabled() &&
+        renWin->OffscreenColorTextureShared;
+      renWin->ColorReadbackFromOffscreen = directOffscreenReadback;
     }
     else
 #endif
@@ -1298,7 +1302,8 @@ void vtkMetalRenderer::DeviceRender()
       id<MTLTexture> depthCopyTex = (__bridge id<MTLTexture>)renWin->DepthCopyTexture;
       id<MTLTexture> depthTex = (__bridge id<MTLTexture>)renWin->DepthTexture;
 
-      const bool copyColor = colorCopyTex && renWin->GetColorReadbackEnabled();
+      const bool copyColor = colorCopyTex && renWin->GetColorReadbackEnabled() &&
+        !directOffscreenReadback;
       const bool copyDepth =
         depthCopyTex && depthTex && renWin->GetDepthReadbackEnabled();
       if (copyColor || copyDepth)

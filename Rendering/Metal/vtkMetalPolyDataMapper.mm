@@ -956,6 +956,10 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
   int ActorTextureHeight = 0;
   int CachedTextureWrap = -1;
   std::vector<unsigned char> TextureUploadData;
+  std::vector<unsigned char> TextureSourceSnapshot;
+  int TextureSourceWidth = 0;
+  int TextureSourceHeight = 0;
+  int TextureSourceComponents = 0;
   id<MTLTexture> DefaultTexture = nil;   // 1x1 white fallback
   id<MTLSamplerState> DefaultSampler = nil;
   vtkMTimeType CachedTextureMTime = 0;
@@ -1670,6 +1674,10 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
     ActorTextureHeight = 0;
     CachedTextureWrap = -1;
     TextureUploadData.clear();
+    TextureSourceSnapshot.clear();
+    TextureSourceWidth = 0;
+    TextureSourceHeight = 0;
+    TextureSourceComponents = 0;
     vtkMetalMRC::ReleaseAndNil(DefaultTexture);
     vtkMetalMRC::ReleaseAndNil(DefaultSampler);
     CachedTextureMTime = 0;
@@ -9995,10 +10003,6 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
     return;
   }
 
-  // Texture changed.
-  this->Internals->InvalidateRenderBundle();
-  this->Internals->CachedTextureMTime = texMTime;
-
   vtkImageData* image = texture->GetInput();
   vtkDataArray* scalars = image->GetPointData()->GetScalars();
   if (!scalars)
@@ -10064,6 +10068,56 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
   // Determine pixel format — convert to RGBA8Unorm for simplicity
   MTLPixelFormat pixelFormat = MTLPixelFormatRGBA8Unorm;
 
+  const int wrap = texture->GetWrap();
+  const int xMin = extent[0];
+  const int yMin = extent[2];
+  const int zMin = extent[4];
+  const size_t sourceRowBytes = static_cast<size_t>(width) * numComponents;
+  const size_t sourceSize = sourceRowBytes * static_cast<size_t>(height);
+  std::vector<unsigned char>& sourceSnapshot =
+    this->Internals->TextureSourceSnapshot;
+  bool unchanged = this->Internals->ActorTexture != nil &&
+    this->Internals->ActorTextureWidth == width &&
+    this->Internals->ActorTextureHeight == height &&
+    this->Internals->ActorSampler != nil &&
+    this->Internals->CachedTextureWrap == wrap &&
+    this->Internals->TextureSourceWidth == width &&
+    this->Internals->TextureSourceHeight == height &&
+    this->Internals->TextureSourceComponents == numComponents &&
+    sourceSnapshot.size() == sourceSize;
+  if (unchanged)
+  {
+    for (int y = 0; y < height; ++y)
+    {
+      const unsigned char* src =
+        static_cast<const unsigned char*>(image->GetScalarPointer(xMin, yMin + y, zMin));
+      if (memcmp(sourceSnapshot.data() + static_cast<size_t>(y) * sourceRowBytes,
+            src, sourceRowBytes) != 0)
+      {
+        unchanged = false;
+        break;
+      }
+    }
+  }
+  if (unchanged)
+  {
+    return;
+  }
+
+  this->Internals->InvalidateRenderBundle();
+  this->Internals->CachedTextureMTime = texMTime;
+  sourceSnapshot.resize(sourceSize);
+  for (int y = 0; y < height; ++y)
+  {
+    const unsigned char* src =
+      static_cast<const unsigned char*>(image->GetScalarPointer(xMin, yMin + y, zMin));
+    memcpy(sourceSnapshot.data() + static_cast<size_t>(y) * sourceRowBytes,
+      src, sourceRowBytes);
+  }
+  this->Internals->TextureSourceWidth = width;
+  this->Internals->TextureSourceHeight = height;
+  this->Internals->TextureSourceComponents = numComponents;
+
   if (!this->Internals->ActorTexture ||
       this->Internals->ActorTextureWidth != width ||
       this->Internals->ActorTextureHeight != height)
@@ -10089,24 +10143,24 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
     this->Internals->ActorTextureHeight = height;
   }
 
-  const int xMin = extent[0];
-  const int yMin = extent[2];
-  const int zMin = extent[4];
   const size_t rowBytes = static_cast<size_t>(width) * 4;
   std::vector<unsigned char>& rgbaData = this->Internals->TextureUploadData;
-  rgbaData.resize(rowBytes * static_cast<size_t>(height));
-
-  for (int y = 0; y < height; ++y)
+  const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
+  if (numComponents == 4)
   {
-    const unsigned char* src =
-      static_cast<const unsigned char*>(image->GetScalarPointer(xMin, yMin + y, zMin));
-    unsigned char* dst = rgbaData.data() + static_cast<size_t>(y) * rowBytes;
+    rgbaData = sourceSnapshot;
+  }
+  else
+  {
+    rgbaData.resize(rowBytes * static_cast<size_t>(height));
+    const unsigned char* src = sourceSnapshot.data();
+    unsigned char* dst = rgbaData.data();
     switch (numComponents)
     {
       case 1:
-        for (int x = 0; x < width; ++x)
+        for (size_t i = 0; i < pixelCount; ++i)
         {
-          const unsigned char v = src[x];
+          const unsigned char v = src[i];
           dst[0] = v;
           dst[1] = v;
           dst[2] = v;
@@ -10115,7 +10169,7 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
         }
         break;
       case 2:
-        for (int x = 0; x < width; ++x)
+        for (size_t i = 0; i < pixelCount; ++i)
         {
           dst[0] = src[0];
           dst[1] = src[0];
@@ -10126,7 +10180,7 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
         }
         break;
       case 3:
-        for (int x = 0; x < width; ++x)
+        for (size_t i = 0; i < pixelCount; ++i)
         {
           dst[0] = src[0];
           dst[1] = src[1];
@@ -10136,11 +10190,8 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
           dst += 4;
         }
         break;
-      case 4:
-        memcpy(dst, src, rowBytes);
-        break;
       default:
-        for (int x = 0; x < width; ++x)
+        for (size_t i = 0; i < pixelCount; ++i)
         {
           dst[0] = dst[1] = dst[2] = dst[3] = 255;
           dst += 4;
@@ -10155,7 +10206,6 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
                                   withBytes:rgbaData.data()
                                 bytesPerRow:rowBytes];
 
-  const int wrap = texture->GetWrap();
   if (!this->Internals->ActorSampler || this->Internals->CachedTextureWrap != wrap)
   {
     MTLSamplerDescriptor* samplerDesc = [[MTLSamplerDescriptor alloc] init];

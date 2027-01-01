@@ -22,6 +22,7 @@
 
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#include <objc/runtime.h>
 #if TARGET_OS_IOS
 #import <UIKit/UIKit.h>
 #endif
@@ -29,6 +30,12 @@
 VTK_ABI_NAMESPACE_BEGIN
 
 vtkStandardNewMacro(vtkMetalRenderWindow);
+
+namespace
+{
+std::mutex gMetalSharedShaderLibraryMutex;
+char kMetalSharedShaderLibraryAssociationKey;
+}
 
 //------------------------------------------------------------------------------
 vtkOverrideAttribute* vtkMetalRenderWindow::CreateOverrideAttributes()
@@ -142,10 +149,6 @@ void* vtkMetalRenderWindow::GetSharedShaderLibrary()
 {
   @autoreleasepool
   {
-    // Fast path (double-checked locking, lock-free): the cached library is read
-    // with an atomic acquire load. An acquire-load pairs with the release-store
-    // that publishes the library, so a library compiled by another thread is
-    // fully initialized before it is used here.
     id<MTLLibrary> lib = (id<MTLLibrary>)this->SharedShaderLibrary.load(std::memory_order_acquire);
     if (lib)
     {
@@ -159,27 +162,32 @@ void* vtkMetalRenderWindow::GetSharedShaderLibrary()
       return nullptr;
     }
 
-    // Slow path: compile under the lock (at most one thread), re-checking the
-    // cache so a library published while we waited is reused instead of
-    // overwritten (which would leak the first one). The library is released by
-    // Finalize() (device re-created on the next Initialize), so an empty cache
-    // here also means recompile after Finalize; a std::call_once flag could not
-    // be re-armed, hence the plain cache + mutex.
-    std::lock_guard<std::mutex> lock(this->ShaderLibraryMutex);
+    std::lock_guard<std::mutex> lock(gMetalSharedShaderLibraryMutex);
     lib = (id<MTLLibrary>)this->SharedShaderLibrary.load(std::memory_order_relaxed);
     if (lib)
     {
       return (void*)lib;
     }
 
-    NSString* source = [NSString stringWithUTF8String:vtkMetalShaders];
-    NSError* error = nil;
-    lib = [device newLibraryWithSource:source options:nil error:&error];
-    if (!lib)
+    lib = (id<MTLLibrary>)objc_getAssociatedObject(
+      device, &kMetalSharedShaderLibraryAssociationKey);
+    if (lib)
     {
-      vtkErrorMacro(<< "Failed to compile shared shader library: "
-                    << [[error localizedDescription] UTF8String]);
-      return nullptr;
+      [lib retain];
+    }
+    else
+    {
+      NSString* source = [NSString stringWithUTF8String:vtkMetalShaders];
+      NSError* error = nil;
+      lib = [device newLibraryWithSource:source options:nil error:&error];
+      if (!lib)
+      {
+        vtkErrorMacro(<< "Failed to compile shared shader library: "
+                      << [[error localizedDescription] UTF8String]);
+        return nullptr;
+      }
+      objc_setAssociatedObject(device, &kMetalSharedShaderLibraryAssociationKey, lib,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     this->SharedShaderLibrary.store((void*)lib, std::memory_order_release);
     return (void*)lib;
@@ -262,7 +270,9 @@ void vtkMetalRenderWindow::Finalize()
     [(id)this->OffscreenColorTexture release];
     this->OffscreenColorTexture = nullptr;
   }
+  this->OffscreenColorTextureShared = false;
 #endif
+  this->ColorReadbackFromOffscreen = false;
 
   this->DestroyMultisampleAttachments();
 
@@ -531,16 +541,18 @@ void vtkMetalRenderWindow::RecreateOffscreenColorTexture()
                                                                                    width:this->Size[0]
                                                                                   height:this->Size[1]
                                                                                mipmapped:NO];
-    // Private storage: only the GPU renders to this buffer; it is never read
-    // back by the CPU (benchmark timing only). RenderTarget/ShaderRead usage
-    // matches the drawable texture so all passes (opaque, translucent, OIT,
-    // depth-peel and overlay resolves) accept it as a color attachment.
+    // RenderTarget/ShaderRead usage matches the drawable texture so all passes
+    // accept it as a color attachment. Shared storage is used when CPU color
+    // read-back is enabled so snapshots read the target directly without a
+    // private-to-shared blit; benchmark-only offscreen windows stay private.
     desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    desc.storageMode = MTLStorageModePrivate;
+    const bool shared = this->GetColorReadbackEnabled();
+    desc.storageMode = shared ? MTLStorageModeShared : MTLStorageModePrivate;
 
     // newTextureWithDescriptor returns +1 (new rule); member owns it directly.
     id<MTLTexture> tex = [device newTextureWithDescriptor:desc];
     this->OffscreenColorTexture = (void*)tex;
+    this->OffscreenColorTextureShared = shared;
   }
 }
 #endif
@@ -698,12 +710,29 @@ void vtkMetalRenderWindow::Render()
         this->RecreateIdsTexture();
       }
 
+#ifdef VTK_METAL_ENABLE_OFFSCREEN_TARGET
+      if (this->GetUseOffScreenBuffers())
+      {
+        id<MTLTexture> offscreenTex = (id<MTLTexture>)this->OffscreenColorTexture;
+        const bool wantShared = this->GetColorReadbackEnabled();
+        if (!offscreenTex || offscreenTex.width != (NSUInteger)this->Size[0] ||
+            offscreenTex.height != (NSUInteger)this->Size[1] ||
+            this->OffscreenColorTextureShared != wantShared)
+        {
+          this->RecreateOffscreenColorTexture();
+        }
+      }
+#endif
+
+      bool directOffscreenReadback = false;
+#ifdef VTK_METAL_ENABLE_OFFSCREEN_TARGET
+      directOffscreenReadback = this->GetUseOffScreenBuffers() &&
+        this->GetColorReadbackEnabled() && this->OffscreenColorTextureShared &&
+        this->OffscreenColorTexture != nullptr;
+#endif
+
 #ifdef VTK_METAL_ENABLE_COLOR_READBACK
-      // Allocate read-back textures lazily: windows that do not capture frames
-      // should not pay for unused window-sized shared textures. If a texture
-      // already exists at a stale size while disabled, release it so resizing
-      // does not keep old allocations.
-      if (this->GetColorReadbackEnabled())
+      if (this->GetColorReadbackEnabled() && !directOffscreenReadback)
       {
         id<MTLTexture> colorCopyTex = (id<MTLTexture>)this->ColorCopyTexture;
         if (!colorCopyTex || colorCopyTex.width != (NSUInteger)this->Size[0] ||
@@ -714,13 +743,8 @@ void vtkMetalRenderWindow::Render()
       }
       else if (this->ColorCopyTexture)
       {
-        id<MTLTexture> colorCopyTex = (id<MTLTexture>)this->ColorCopyTexture;
-        if (colorCopyTex.width != (NSUInteger)this->Size[0] ||
-          colorCopyTex.height != (NSUInteger)this->Size[1])
-        {
-          [(id)this->ColorCopyTexture release];
-          this->ColorCopyTexture = nullptr;
-        }
+        [(id)this->ColorCopyTexture release];
+        this->ColorCopyTexture = nullptr;
       }
 
       if (this->GetDepthReadbackEnabled())
@@ -744,20 +768,6 @@ void vtkMetalRenderWindow::Render()
       }
 #endif
 
-#ifdef VTK_METAL_ENABLE_OFFSCREEN_TARGET
-      // Match vtkMetalRenderer: honor UseOffScreenBuffers (not just
-      // OffScreenRendering) so resize-capture filters that only set
-      // UseOffScreenBuffers get an offscreen target of the new size.
-      if (this->GetUseOffScreenBuffers())
-      {
-        id<MTLTexture> offscreenTex = (id<MTLTexture>)this->OffscreenColorTexture;
-        if (!offscreenTex || offscreenTex.width != (NSUInteger)this->Size[0] ||
-            offscreenTex.height != (NSUInteger)this->Size[1])
-        {
-          this->RecreateOffscreenColorTexture();
-        }
-      }
-#endif
 
       // Recreate multisample attachments when size or sample count changes
       int effectiveSamples = this->GetEffectiveSampleCount();
@@ -774,6 +784,7 @@ void vtkMetalRenderWindow::Render()
     }
   }
 
+  this->ColorReadbackFromOffscreen = false;
   this->Superclass::Render();
 }
 
@@ -1071,7 +1082,8 @@ int vtkMetalRenderWindow::ReadColorCopyData(
 
   @autoreleasepool
   {
-    id<MTLTexture> colorTex = (__bridge id<MTLTexture>)this->ColorCopyTexture;
+    id<MTLTexture> colorTex = (__bridge id<MTLTexture>)(
+      this->ColorReadbackFromOffscreen ? this->OffscreenColorTexture : this->ColorCopyTexture);
     if (!colorTex)
     {
       return 0;
@@ -1174,7 +1186,8 @@ int vtkMetalRenderWindow::ReadColorCopyDataBGRA(
 
   @autoreleasepool
   {
-    id<MTLTexture> colorTex = (__bridge id<MTLTexture>)this->ColorCopyTexture;
+    id<MTLTexture> colorTex = (__bridge id<MTLTexture>)(
+      this->ColorReadbackFromOffscreen ? this->OffscreenColorTexture : this->ColorCopyTexture);
     if (!colorTex)
     {
       return 0;
@@ -1549,8 +1562,9 @@ int vtkMetalRenderWindow::WritePixelData(
     }
 
 #ifdef VTK_METAL_ENABLE_COLOR_READBACK
-    id<MTLTexture> colorCopyTex = (__bridge id<MTLTexture>)this->ColorCopyTexture;
-    if (colorCopyTex && this->GetColorReadbackEnabled())
+    id<MTLTexture> colorReadbackTex = (__bridge id<MTLTexture>)(
+      this->ColorReadbackFromOffscreen ? this->OffscreenColorTexture : this->ColorCopyTexture);
+    if (colorReadbackTex && this->GetColorReadbackEnabled())
     {
       id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
       blit.label = @"VTK SetPixelData Copy to Readback";
@@ -1559,7 +1573,7 @@ int vtkMetalRenderWindow::WritePixelData(
                 sourceLevel:0
                sourceOrigin:MTLOriginMake(0, 0, 0)
                  sourceSize:srcSize
-                  toTexture:colorCopyTex
+                  toTexture:colorReadbackTex
            destinationSlice:0
            destinationLevel:0
           destinationOrigin:destOrigin];

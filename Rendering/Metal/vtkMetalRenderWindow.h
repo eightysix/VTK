@@ -443,8 +443,10 @@ protected:
   void* ColorCopyTexture = nullptr; // id<MTLTexture> — BGRA8Unorm, MTLStorageModeShared, color read-back
   void* DepthCopyTexture = nullptr; // id<MTLTexture> — Depth32Float, MTLStorageModeShared, depth read-back
 #ifdef VTK_METAL_ENABLE_OFFSCREEN_TARGET
-  void* OffscreenColorTexture = nullptr; // id<MTLTexture> — BGRA8Unorm, MTLStorageModePrivate, offscreen target
+  void* OffscreenColorTexture = nullptr; // id<MTLTexture> — BGRA8Unorm offscreen target
+  bool OffscreenColorTextureShared = false; // shared storage when color readback enabled
 #endif
+  bool ColorReadbackFromOffscreen = false;
   void* MultisampleColorTexture = nullptr; // id<MTLTexture> — MSAA color (MTLTextureType2DMultisample)
   void* MultisampleDepthTexture = nullptr; // id<MTLTexture> — MSAA depth (MTLTextureType2DMultisample)
   void* ColorCopyPipeline = nullptr; // id<MTLRenderPipelineState>
@@ -487,15 +489,9 @@ protected:
   // read-back so snapshots do not allocate/copy an unused depth texture.
   bool DepthReadbackEnabled = true;
 
-  // Shared shader library — compiled once and reused across all pipelines.
-  // Released in Finalize() and lazily recompiled on the next render. Atomic so
-  // the getter's cache-hit path is a single lock-free load (double-checked
-  // locking) with no mutex overhead.
+  // Shared shader library — compiled once per Metal device and reused across
+  // windows. Atomic so the getter's cache-hit path is a single lock-free load.
   std::atomic<void*> SharedShaderLibrary{nullptr};  // id<MTLLibrary>
-
-  // Serializes lazy (re)compilation of SharedShaderLibrary so concurrent
-  // callers compile at most once and never overwrite an existing library.
-  std::mutex ShaderLibraryMutex;
 
   // Custom shader libraries (id<MTLLibrary>) compiled from the shared MSL
   // source with per-actor vtkShaderProperty replacements applied, keyed by the
