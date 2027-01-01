@@ -51,7 +51,9 @@
 #include <unordered_map>
 #import <QuartzCore/CAMetalLayer.h>
 
+#include <cstring>
 #include <map>
+#include <memory>
 #include <vector>
 #include <cmath>
 #include <variant>
@@ -955,8 +957,10 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
   int ActorTextureWidth = 0;
   int ActorTextureHeight = 0;
   int CachedTextureWrap = -1;
-  std::vector<unsigned char> TextureUploadData;
-  std::vector<unsigned char> TextureSourceSnapshot;
+  std::unique_ptr<unsigned char[]> TextureUploadData;
+  size_t TextureUploadDataSize = 0;
+  std::unique_ptr<unsigned char[]> TextureSourceSnapshot;
+  size_t TextureSourceSnapshotSize = 0;
   int TextureSourceWidth = 0;
   int TextureSourceHeight = 0;
   int TextureSourceComponents = 0;
@@ -1673,8 +1677,10 @@ struct vtkMetalPolyDataMapper::vtkMetalPolyDataMapperInternals
     ActorTextureWidth = 0;
     ActorTextureHeight = 0;
     CachedTextureWrap = -1;
-    TextureUploadData.clear();
-    TextureSourceSnapshot.clear();
+    TextureUploadData.reset();
+    TextureUploadDataSize = 0;
+    TextureSourceSnapshot.reset();
+    TextureSourceSnapshotSize = 0;
     TextureSourceWidth = 0;
     TextureSourceHeight = 0;
     TextureSourceComponents = 0;
@@ -10074,7 +10080,7 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
   const int zMin = extent[4];
   const size_t sourceRowBytes = static_cast<size_t>(width) * numComponents;
   const size_t sourceSize = sourceRowBytes * static_cast<size_t>(height);
-  std::vector<unsigned char>& sourceSnapshot =
+  std::unique_ptr<unsigned char[]>& sourceSnapshot =
     this->Internals->TextureSourceSnapshot;
   bool unchanged = this->Internals->ActorTexture != nil &&
     this->Internals->ActorTextureWidth == width &&
@@ -10084,14 +10090,15 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
     this->Internals->TextureSourceWidth == width &&
     this->Internals->TextureSourceHeight == height &&
     this->Internals->TextureSourceComponents == numComponents &&
-    sourceSnapshot.size() == sourceSize;
+    sourceSnapshot != nullptr &&
+    this->Internals->TextureSourceSnapshotSize == sourceSize;
   if (unchanged)
   {
     for (int y = 0; y < height; ++y)
     {
       const unsigned char* src =
         static_cast<const unsigned char*>(image->GetScalarPointer(xMin, yMin + y, zMin));
-      if (memcmp(sourceSnapshot.data() + static_cast<size_t>(y) * sourceRowBytes,
+      if (memcmp(sourceSnapshot.get() + static_cast<size_t>(y) * sourceRowBytes,
             src, sourceRowBytes) != 0)
       {
         unchanged = false;
@@ -10106,12 +10113,17 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
 
   this->Internals->InvalidateRenderBundle();
   this->Internals->CachedTextureMTime = texMTime;
-  sourceSnapshot.resize(sourceSize);
+  if (sourceSnapshot == nullptr ||
+      this->Internals->TextureSourceSnapshotSize != sourceSize)
+  {
+    sourceSnapshot.reset(new unsigned char[sourceSize]);
+    this->Internals->TextureSourceSnapshotSize = sourceSize;
+  }
   for (int y = 0; y < height; ++y)
   {
     const unsigned char* src =
       static_cast<const unsigned char*>(image->GetScalarPointer(xMin, yMin + y, zMin));
-    memcpy(sourceSnapshot.data() + static_cast<size_t>(y) * sourceRowBytes,
+    memcpy(sourceSnapshot.get() + static_cast<size_t>(y) * sourceRowBytes,
       src, sourceRowBytes);
   }
   this->Internals->TextureSourceWidth = width;
@@ -10144,17 +10156,21 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
   }
 
   const size_t rowBytes = static_cast<size_t>(width) * 4;
-  std::vector<unsigned char>& rgbaData = this->Internals->TextureUploadData;
   const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
-  if (numComponents == 4)
+  const unsigned char* uploadData = sourceSnapshot.get();
+  if (numComponents != 4)
   {
-    rgbaData = sourceSnapshot;
-  }
-  else
-  {
-    rgbaData.resize(rowBytes * static_cast<size_t>(height));
-    const unsigned char* src = sourceSnapshot.data();
-    unsigned char* dst = rgbaData.data();
+    const size_t uploadSize = rowBytes * static_cast<size_t>(height);
+    std::unique_ptr<unsigned char[]>& rgbaData =
+      this->Internals->TextureUploadData;
+    if (rgbaData == nullptr ||
+        this->Internals->TextureUploadDataSize != uploadSize)
+    {
+      rgbaData.reset(new unsigned char[uploadSize]);
+      this->Internals->TextureUploadDataSize = uploadSize;
+    }
+    const unsigned char* src = sourceSnapshot.get();
+    unsigned char* dst = rgbaData.get();
     switch (numComponents)
     {
       case 1:
@@ -10198,12 +10214,13 @@ void vtkMetalPolyDataMapper::UpdateActorTexture(void* mtlDevice, vtkActor* actor
         }
         break;
     }
+    uploadData = rgbaData.get();
   }
 
   MTLRegion region = MTLRegionMake2D(0, 0, width, height);
   [this->Internals->ActorTexture replaceRegion:region
                                 mipmapLevel:0
-                                  withBytes:rgbaData.data()
+                                  withBytes:uploadData
                                 bytesPerRow:rowBytes];
 
   if (!this->Internals->ActorSampler || this->Internals->CachedTextureWrap != wrap)
