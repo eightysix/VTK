@@ -12,6 +12,7 @@
 #include "vtkImageProperty.h"
 #include "vtkImageResliceMapper.h"
 #include "vtkImageResliceToColors.h"
+#include "vtkImageStencilData.h"
 #include "vtkImageSlice.h"
 #include "vtkLookupTable.h"
 #include "vtkMatrix4x4.h"
@@ -578,22 +579,107 @@ int main(int argc, char* argv[])
     Compare(sc.Name, cpu, gpu);
   }
 
-  // Interactive path: ResampleToScreenPixelsOff should still use the GPU
-  // screen-resampled output and match a screen-resampled CPU reference.
+  // Interactive path: ResampleToScreenPixelsOff uses the offscreen resample
+  // layout and matches the CPU off/texture path.
   {
     Harness h;
     h.Init(smallVol, 256, 256);
-    Scenario sc{ "interactive-off-vs-cpu-on", VTK_IMAGE_SLAB_MAX, 10.0, false, false };
+    Scenario sc{ "interactive-off-vs-cpu-off", VTK_IMAGE_SLAB_MAX, 10.0, false, false };
     h.Configure(sc);
     Capture cpu, gpu;
-    SetCpuMode(true);
-    h.mapper->ResampleToScreenPixelsOn();
-    h.mapper->Modified();
-    RenderAndCapture(h.renWin, cpu);
     SetCpuMode(false);
     h.mapper->ResampleToScreenPixelsOff();
     h.mapper->Modified();
     RenderAndCapture(h.renWin, gpu);
+    h.RequireGPU(sc.Name);
+    SetCpuMode(true);
+    h.mapper->ResampleToScreenPixelsOff();
+    h.mapper->Modified();
+    RenderAndCapture(h.renWin, cpu);
+    Compare(sc.Name, cpu, gpu);
+  }
+
+  {
+    // Interactive off mode with coarse image sample factor.
+    Harness h;
+    h.Init(smallVol, 256, 256);
+    Scenario sc{ "interactive-off-image-sample-factor-4", VTK_IMAGE_SLAB_MAX, 10.0, false, false };
+    h.Configure(sc);
+    h.mapper->ResampleToScreenPixelsOff();
+    h.mapper->SetImageSampleFactor(4);
+    h.mapper->Modified();
+    Capture cpu, gpu;
+    SetCpuMode(false);
+    RenderAndCapture(h.renWin, gpu);
+    h.RequireGPU(sc.Name);
+    SetCpuMode(true);
+    h.mapper->ResampleToScreenPixelsOff();
+    h.mapper->SetImageSampleFactor(4);
+    h.mapper->Modified();
+    RenderAndCapture(h.renWin, cpu);
+    Compare(sc.Name, cpu, gpu);
+  }
+
+  {
+    // Interactive off mode with mapper border on.
+    Harness h;
+    h.Init(smallVol, 256, 256);
+    Scenario sc{ "interactive-off-border-on", VTK_IMAGE_SLAB_MAX, 0.0, false, false };
+    h.Configure(sc);
+    h.mapper->BorderOn();
+    h.mapper->ResampleToScreenPixelsOff();
+    h.mapper->Modified();
+    Capture cpu, gpu;
+    SetCpuMode(false);
+    RenderAndCapture(h.renWin, gpu);
+    h.RequireGPU(sc.Name);
+    SetCpuMode(true);
+    h.mapper->ResampleToScreenPixelsOff();
+    h.mapper->Modified();
+    RenderAndCapture(h.renWin, cpu);
+    Compare(sc.Name, cpu, gpu);
+  }
+
+  {
+    // Interactive off mode with clipping plane.
+    Harness h;
+    h.Init(smallVol, 256, 256);
+    Scenario sc{ "interactive-off-clipping-plane", VTK_IMAGE_SLAB_MAX, 10.0, false, false };
+    h.Configure(sc);
+    vtkNew<vtkPlane> plane1;
+    plane1->SetOrigin(35.0, 30.0, 20.0);
+    plane1->SetNormal(1.0, 0.2, 0.1);
+    h.mapper->AddClippingPlane(plane1);
+    h.mapper->ResampleToScreenPixelsOff();
+    h.mapper->Modified();
+    Capture cpu, gpu;
+    SetCpuMode(false);
+    RenderAndCapture(h.renWin, gpu);
+    h.RequireGPU(sc.Name);
+    SetCpuMode(true);
+    h.mapper->ResampleToScreenPixelsOff();
+    h.mapper->Modified();
+    RenderAndCapture(h.renWin, cpu);
+    Compare(sc.Name, cpu, gpu);
+  }
+
+  {
+    // Interactive off mode with separate window/level operation.
+    Harness h;
+    h.Init(smallVol, 256, 256);
+    Scenario sc{ "interactive-off-separate-window-level", VTK_IMAGE_SLAB_MAX, 10.0, false, false };
+    h.Configure(sc);
+    h.mapper->SeparateWindowLevelOperationOn();
+    h.mapper->ResampleToScreenPixelsOff();
+    h.mapper->Modified();
+    Capture cpu, gpu;
+    SetCpuMode(false);
+    RenderAndCapture(h.renWin, gpu);
+    h.RequireGPU(sc.Name);
+    SetCpuMode(true);
+    h.mapper->ResampleToScreenPixelsOff();
+    h.mapper->Modified();
+    RenderAndCapture(h.renWin, cpu);
     Compare(sc.Name, cpu, gpu);
   }
 
@@ -799,7 +885,7 @@ int main(int argc, char* argv[])
     h.RequireGPU(sc.Name);
     Capture cpu;
     SetCpuMode(true);
-    h.mapper->ResampleToScreenPixelsOn();
+    h.mapper->ResampleToScreenPixelsOff();
     h.mapper->Modified();
     RenderAndCapture(h.renWin, cpu);
     Compare(sc.Name, cpu, gpu, 0.5);
@@ -861,7 +947,7 @@ int main(int argc, char* argv[])
     h.RequireGPU(sc.Name);
     Capture cpu;
     SetCpuMode(true);
-    h.mapper->ResampleToScreenPixelsOn();
+    h.mapper->ResampleToScreenPixelsOff();
     h.mapper->Modified();
     RenderAndCapture(h.renWin, cpu);
     Compare(sc.Name, cpu, gpu);
@@ -1015,11 +1101,66 @@ int main(int argc, char* argv[])
       h.mapper->Modified();
       Capture cpu, gpu;
       SetCpuMode(true);
-      h.mapper->ResampleToScreenPixelsOn();
+      if (c.InteractiveOff)
+      {
+        h.mapper->ResampleToScreenPixelsOff();
+      }
+      else
+      {
+        h.mapper->ResampleToScreenPixelsOn();
+      }
       h.mapper->Modified();
       RenderAndCapture(h.renWin, cpu);
       SetCpuMode(false);
       if (c.InteractiveOff)
+      {
+        h.mapper->ResampleToScreenPixelsOff();
+        h.mapper->Modified();
+      }
+      RenderAndCapture(h.renWin, gpu);
+      h.RequireGPU(sc.Name);
+      Compare(sc.Name, cpu, gpu);
+    }
+  }
+
+  {
+    // Partial near/far camera clipping on an oblique explicit slice plane.
+    auto volume = MakeVolume(72, 64, 40, 1.0, 1.0, 1.25);
+    for (int interactiveOff = 0; interactiveOff <= 1; ++interactiveOff)
+    {
+      Harness h;
+      h.Init(volume, 256, 256);
+      Scenario sc{ interactiveOff ? "2d-oblique-near-far-clip-off" : "2d-oblique-near-far-clip",
+        VTK_IMAGE_SLAB_MAX, 0.0, false, false };
+      h.Configure(sc);
+      vtkNew<vtkPlane> plane;
+      plane->SetOrigin(35.5, 31.5, 24.0);
+      plane->SetNormal(0.32, 0.21, 0.92);
+      h.mapper->SliceFacesCameraOff();
+      h.mapper->SliceAtFocalPointOff();
+      h.mapper->SetSlicePlane(plane);
+      double dir[3] = { 0.32, -0.47, 0.82 };
+      double n = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+      dir[0] /= n; dir[1] /= n; dir[2] /= n;
+      h.cam->ParallelProjectionOn();
+      h.cam->SetFocalPoint(35.5, 31.5, 24.0);
+      h.cam->SetPosition(35.5 + dir[0] * 600.0, 31.5 + dir[1] * 600.0, 24.0 + dir[2] * 600.0);
+      h.cam->SetViewUp(0.0, 1.0, 0.0);
+      h.cam->SetParallelScale(40.0);
+      h.cam->SetClippingRange(590.0, 610.0);
+      h.mapper->Modified();
+      Capture cpu, gpu;
+      SetCpuMode(true);
+      if (interactiveOff)
+      {
+        h.mapper->ResampleToScreenPixelsOff();
+        h.mapper->Modified();
+      }
+      RenderAndCapture(h.renWin, cpu);
+      h.ren->ResetCameraClippingRange();
+      h.cam->SetClippingRange(590.0, 610.0);
+      SetCpuMode(false);
+      if (interactiveOff)
       {
         h.mapper->ResampleToScreenPixelsOff();
         h.mapper->Modified();
@@ -1165,7 +1306,7 @@ int main(int argc, char* argv[])
     h.mapper->AutoAdjustImageQualityOn();
     h.mapper->ResampleToScreenPixelsOn();
     h.mapper->Modified();
-    h.slice->SetAllocatedRenderTime(0.1, h.ren);
+    h.renWin->SetDesiredUpdateRate(10.0);
     Capture gpu;
     SetCpuMode(false);
     RenderAndCapture(h.renWin, gpu);
@@ -1173,6 +1314,7 @@ int main(int argc, char* argv[])
     Capture cpu;
     SetCpuMode(true);
     h.mapper->AutoAdjustImageQualityOff();
+    h.mapper->ResampleToScreenPixelsOff();
     h.mapper->Modified();
     RenderAndCapture(h.renWin, cpu);
     Compare(sc.Name, cpu, gpu);
@@ -1334,7 +1476,67 @@ int main(int argc, char* argv[])
     {
       Harness h;
       h.Init(volume, 256, 256);
-      Scenario sc{ "reslice-transform-nonlinear-fallback", VTK_IMAGE_SLAB_MAX, 0.0, false, false };
+      Scenario sc{ "reslice-axes-perspective", VTK_IMAGE_SLAB_MAX, 0.0, false, false };
+      h.Configure(sc);
+      vtkNew<vtkMatrix4x4> axes;
+      axes->Identity();
+      axes->SetElement(3, 2, 0.01);
+      h.mapper->GetImageReslice()->SetResliceAxes(axes);
+      h.mapper->Modified();
+      Capture cpu, gpu;
+      SetCpuMode(true);
+      RenderAndCapture(h.renWin, cpu);
+      SetCpuMode(false);
+      RenderAndCapture(h.renWin, gpu);
+      h.RequireGPU(sc.Name);
+      Compare(sc.Name, cpu, gpu, 0.2);
+    }
+
+    {
+      Harness h;
+      h.Init(volume, 256, 256);
+      Scenario sc{ "reslice-transform-nonlinear", VTK_IMAGE_SLAB_MAX, 0.0, false, false };
+      h.Configure(sc);
+      auto makeTps = []() {
+        vtkSmartPointer<vtkPoints> source = vtkSmartPointer<vtkPoints>::New();
+        source->InsertNextPoint(12.0, 10.0, 8.0);
+        source->InsertNextPoint(60.0, 10.0, 8.0);
+        source->InsertNextPoint(12.0, 54.0, 8.0);
+        source->InsertNextPoint(12.0, 10.0, 40.0);
+        source->InsertNextPoint(60.0, 54.0, 8.0);
+        source->InsertNextPoint(60.0, 10.0, 40.0);
+        source->InsertNextPoint(12.0, 54.0, 40.0);
+        source->InsertNextPoint(60.0, 54.0, 40.0);
+        vtkSmartPointer<vtkPoints> target = vtkSmartPointer<vtkPoints>::New();
+        for (vtkIdType i = 0; i < source->GetNumberOfPoints(); ++i)
+        {
+          double p[3];
+          source->GetPoint(i, p);
+          target->InsertNextPoint(p[0] + 2.0 * std::sin(p[1] * 0.07),
+            p[1] + 1.5 * std::cos(p[2] * 0.11), p[2] + 1.0 * std::sin(p[0] * 0.09));
+        }
+        vtkSmartPointer<vtkThinPlateSplineTransform> tps =
+          vtkSmartPointer<vtkThinPlateSplineTransform>::New();
+        tps->SetBasisToR();
+        tps->SetSourceLandmarks(source);
+        tps->SetTargetLandmarks(target);
+        return tps;
+      };
+      h.mapper->GetImageReslice()->SetResliceTransform(makeTps());
+      h.mapper->Modified();
+      Capture cpu, gpu;
+      SetCpuMode(true);
+      RenderAndCapture(h.renWin, cpu);
+      SetCpuMode(false);
+      RenderAndCapture(h.renWin, gpu);
+      h.RequireGPU(sc.Name);
+      Compare(sc.Name, cpu, gpu, 0.2);
+    }
+
+    {
+      Harness h;
+      h.Init(volume, 256, 256);
+      Scenario sc{ "reslice-transform-nonlinear-slab", VTK_IMAGE_SLAB_MEAN, 10.0, false, false };
       h.Configure(sc);
       vtkNew<vtkPoints> source;
       source->InsertNextPoint(12.0, 10.0, 8.0);
@@ -1364,9 +1566,164 @@ int main(int argc, char* argv[])
       RenderAndCapture(h.renWin, cpu);
       SetCpuMode(false);
       RenderAndCapture(h.renWin, gpu);
+      h.RequireGPU(sc.Name);
+      Compare(sc.Name, cpu, gpu, 0.2);
+    }
+
+    {
+      Harness h;
+      h.Init(volume, 256, 256);
+      Scenario sc{ "reslice-axes-nonlinear", VTK_IMAGE_SLAB_MAX, 0.0, false, false };
+      h.Configure(sc);
+      vtkNew<vtkMatrix4x4> axes = makeAxes(9.0, 4.0);
+      vtkNew<vtkPoints> source;
+      source->InsertNextPoint(12.0, 10.0, 8.0);
+      source->InsertNextPoint(60.0, 10.0, 8.0);
+      source->InsertNextPoint(12.0, 54.0, 8.0);
+      source->InsertNextPoint(12.0, 10.0, 40.0);
+      source->InsertNextPoint(60.0, 54.0, 8.0);
+      source->InsertNextPoint(60.0, 10.0, 40.0);
+      source->InsertNextPoint(12.0, 54.0, 40.0);
+      source->InsertNextPoint(60.0, 54.0, 40.0);
+      vtkNew<vtkPoints> target;
+      for (vtkIdType i = 0; i < source->GetNumberOfPoints(); ++i)
+      {
+        double p[3];
+        source->GetPoint(i, p);
+        target->InsertNextPoint(p[0] + 2.0 * std::sin(p[1] * 0.07),
+          p[1] + 1.5 * std::cos(p[2] * 0.11), p[2] + 1.0 * std::sin(p[0] * 0.09));
+      }
+      vtkNew<vtkThinPlateSplineTransform> tps;
+      tps->SetBasisToR();
+      tps->SetSourceLandmarks(source);
+      tps->SetTargetLandmarks(target);
+      h.mapper->GetImageReslice()->SetResliceAxes(axes);
+      h.mapper->GetImageReslice()->SetResliceTransform(tps);
+      h.mapper->Modified();
+      Capture cpu, gpu;
+      SetCpuMode(true);
+      RenderAndCapture(h.renWin, cpu);
+      SetCpuMode(false);
+      RenderAndCapture(h.renWin, gpu);
+      h.RequireGPU(sc.Name);
+      Compare(sc.Name, cpu, gpu, 0.2);
+    }
+
+    {
+      Harness h;
+      h.Init(volume, 256, 256);
+      Scenario sc{ "reslice-transform-nonlinear-perspective-axes-fallback",
+        VTK_IMAGE_SLAB_MAX, 0.0, false, false };
+      h.Configure(sc);
+      vtkNew<vtkMatrix4x4> axes;
+      axes->Identity();
+      axes->SetElement(3, 2, 0.01);
+      vtkNew<vtkPoints> source;
+      source->InsertNextPoint(12.0, 10.0, 8.0);
+      source->InsertNextPoint(60.0, 10.0, 8.0);
+      source->InsertNextPoint(12.0, 54.0, 8.0);
+      source->InsertNextPoint(12.0, 10.0, 40.0);
+      source->InsertNextPoint(60.0, 54.0, 8.0);
+      source->InsertNextPoint(60.0, 10.0, 40.0);
+      source->InsertNextPoint(12.0, 54.0, 40.0);
+      source->InsertNextPoint(60.0, 54.0, 40.0);
+      vtkNew<vtkPoints> target;
+      for (vtkIdType i = 0; i < source->GetNumberOfPoints(); ++i)
+      {
+        double p[3];
+        source->GetPoint(i, p);
+        target->InsertNextPoint(p[0] + 2.0 * std::sin(p[1] * 0.07),
+          p[1] + 1.5 * std::cos(p[2] * 0.11), p[2] + 1.0 * std::sin(p[0] * 0.09));
+      }
+      vtkNew<vtkThinPlateSplineTransform> tps;
+      tps->SetBasisToR();
+      tps->SetSourceLandmarks(source);
+      tps->SetTargetLandmarks(target);
+      h.mapper->GetImageReslice()->SetResliceAxes(axes);
+      h.mapper->GetImageReslice()->SetResliceTransform(tps);
+      h.mapper->Modified();
+      Capture cpu, gpu;
+      SetCpuMode(true);
+      RenderAndCapture(h.renWin, cpu);
+      SetCpuMode(false);
+      RenderAndCapture(h.renWin, gpu);
       if (h.mapper->GetGPUUsedLastRender())
       {
-        std::cout << "  GPU PATH USED FOR NONLINEAR TRANSFORM: " << sc.Name << std::endl;
+        std::cout << "  GPU PATH UNEXPECTEDLY USED: " << sc.Name << std::endl;
+        gFailed = true;
+      }
+      Compare(sc.Name, cpu, gpu);
+    }
+  }
+
+  {
+    auto volume = MakeVolume(72, 64, 40, 1.0, 1.0, 1.25);
+    {
+      Harness h;
+      h.Init(volume, 256, 256);
+      Scenario sc{ "slab-slice-spacing-fraction", VTK_IMAGE_SLAB_MEAN, 10.0, false, false };
+      h.Configure(sc);
+      h.mapper->GetImageReslice()->SetSlabSliceSpacingFraction(0.5);
+      h.mapper->Modified();
+      Capture cpu, gpu;
+      SetCpuMode(true);
+      RenderAndCapture(h.renWin, cpu);
+      SetCpuMode(false);
+      RenderAndCapture(h.renWin, gpu);
+      h.RequireGPU(sc.Name);
+      Compare(sc.Name, cpu, gpu, 0.2);
+    }
+    {
+      Harness h;
+      h.Init(volume, 256, 256);
+      Scenario sc{ "border-wrap", VTK_IMAGE_SLAB_MAX, 0.0, false, false };
+      h.Configure(sc);
+      h.mapper->BorderOn();
+      h.mapper->GetImageReslice()->SetWrap(1);
+      h.mapper->Modified();
+      Capture cpu, gpu;
+      SetCpuMode(true);
+      RenderAndCapture(h.renWin, cpu);
+      SetCpuMode(false);
+      RenderAndCapture(h.renWin, gpu);
+      h.RequireGPU(sc.Name);
+      Compare(sc.Name, cpu, gpu, 0.2);
+    }
+    {
+      Harness h;
+      h.Init(volume, 256, 256);
+      Scenario sc{ "border-mirror", VTK_IMAGE_SLAB_MAX, 0.0, false, false };
+      h.Configure(sc);
+      h.mapper->BorderOn();
+      h.mapper->GetImageReslice()->SetMirror(1);
+      h.mapper->Modified();
+      Capture cpu, gpu;
+      SetCpuMode(true);
+      RenderAndCapture(h.renWin, cpu);
+      SetCpuMode(false);
+      RenderAndCapture(h.renWin, gpu);
+      h.RequireGPU(sc.Name);
+      Compare(sc.Name, cpu, gpu, 0.2);
+    }
+    {
+      Harness h;
+      h.Init(volume, 256, 256);
+      Scenario sc{ "stencil-fallback", VTK_IMAGE_SLAB_MAX, 0.0, false, false };
+      h.Configure(sc);
+      vtkNew<vtkImageStencilData> stencil;
+      stencil->SetExtent(0, 71, 0, 63, 0, 39);
+      stencil->AllocateExtents();
+      stencil->Fill();
+      h.mapper->GetImageReslice()->SetStencilData(stencil);
+      h.mapper->Modified();
+      Capture cpu, gpu;
+      SetCpuMode(true);
+      RenderAndCapture(h.renWin, cpu);
+      SetCpuMode(false);
+      RenderAndCapture(h.renWin, gpu);
+      if (h.mapper->GetGPUUsedLastRender())
+      {
+        std::cout << "  GPU PATH USED FOR STENCIL: " << sc.Name << std::endl;
         gFailed = true;
       }
       Compare(sc.Name, cpu, gpu, 0.2);

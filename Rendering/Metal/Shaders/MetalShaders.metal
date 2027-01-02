@@ -8733,7 +8733,7 @@ fragment float4 fragment_projected_tetrahedra_main(
 struct MPRResliceUniforms {
   float4x4 outputToInput;
   float4x4 outputIndexToClip;
-  float4 slabStep;
+  float4 slabStep;      // xyzw input-index z-axis
   float4 volumeDims;
   float4 params;        // x slabCount, y slabMode, z trapezoid, w scalarScale
   float4 sampling;      // x nearest, y borderTol, z scalarBias, w opacity
@@ -8743,9 +8743,12 @@ struct MPRResliceUniforms {
   float4 lutBelow;
   float4 lutAbove;
   float4 viewportInfo;  // x,y origin in drawable px; z,w size
-  float4 outputInfo;    // x outXSize, y outYSize, z flipY
+  float4 outputInfo;    // x outXSize, y outYSize, z flipY, w borderMode (0 clamp,1 wrap,2 mirror)
+  float4 quadInfo;      // x prepass, y off-screen separate-result background flag
   float4 textureInfo2;  // xyz extentMin, w components
   float4 lutInfo3;      // x indexed lookup minimum annotation value
+  float4 warpScale;     // xyz warp texture scale, w enabled
+  float4 warpOffset;    // xyz warp texture offset
   ClipPlaneUniforms clipPlanes;
 };
 
@@ -8794,9 +8797,115 @@ struct MPRResliceFragmentOut {
   float depth [[depth(any)]];
 };
 
+inline bool mprResliceSamplePosition(
+    float3 p, float3 extentMin, float3 dims, float3 lo, float3 hi, int borderMode,
+    thread float3& samplePos)
+{
+  if (borderMode == 1) {
+    samplePos = p;
+    return true;
+  }
+  if (borderMode == 2) {
+    float3 range = max(dims - 1.0, 0.0);
+    float3 period = 2.0 * range;
+    float3 rel = abs(p - extentMin);
+    float3 q = float3(0.0);
+    if (range.x > 0.0) {
+      q.x = fmod(rel.x, period.x);
+      q.x = (q.x <= range.x) ? q.x : (period.x - q.x);
+    }
+    if (range.y > 0.0) {
+      q.y = fmod(rel.y, period.y);
+      q.y = (q.y <= range.y) ? q.y : (period.y - q.y);
+    }
+    if (range.z > 0.0) {
+      q.z = fmod(rel.z, period.z);
+      q.z = (q.z <= range.z) ? q.z : (period.z - q.z);
+    }
+    samplePos = extentMin + q;
+    return true;
+  }
+  if (p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z) {
+    return false;
+  }
+  samplePos = p;
+  return true;
+}
+
 vertex float4 vertex_mpr_reslice_main(uint vertex_id [[vertex_id]]) {
   float2 pos = float2((vertex_id << 1) & 2, vertex_id & 2);
   return float4(pos * 2.0 - 1.0, 0.0, 1.0);
+}
+
+inline float3 mprResliceMapPosition(
+    float4 base4, float s, constant MPRResliceUniforms& u,
+    texture3d<float> warpTexture, sampler warpSampler)
+{
+  float4 p4 = base4 + s * u.slabStep;
+  float3 p = p4.xyz / p4.w;
+  if (u.warpScale.w > 0.5) {
+    float3 tc = p * u.warpScale.xyz + u.warpOffset.xyz;
+    p = warpTexture.sample(warpSampler, tc).xyz;
+  }
+  return p;
+}
+
+inline float4 mprResliceMapScalarValue(
+    float value, constant MPRResliceUniforms& u,
+    texture2d<float> lutTexture, sampler lutSampler)
+{
+  float4 rgba;
+  if (u.lutInfo.x < 0.5) {
+    float t = clamp((value - u.lutInfo.y) / max(u.lutInfo.z - u.lutInfo.y, 1e-20), 0.0, 1.0);
+    float l = floor(t * 255.0 + 0.5) / 255.0;
+    rgba = float4(l, l, l, 1.0);
+  } else if (u.lutInfo.x < 1.5) {
+    float r0 = u.lutInfo.y;
+    float r1 = u.lutInfo.z;
+    float mappedValue = value;
+    float mapR0 = r0;
+    float mapR1 = r1;
+    if (u.lutInfo2.z > 0.5) {
+      float2 logRange;
+      mprLogRange(r0, r1, logRange);
+      mappedValue = mprApplyLog(value, r0, r1, logRange);
+      mapR0 = logRange.x;
+      mapR1 = logRange.y;
+    }
+    int n = max(1, int(u.lutInfo2.x + 0.5));
+    int idx;
+    if (mappedValue < mapR0) {
+      idx = 0;
+    } else if (mappedValue > mapR1) {
+      idx = n + 1;
+    } else {
+      float dIndex = (mappedValue - mapR0) * float(n) / max(mapR1 - mapR0, 1e-20);
+      idx = 1 + int(floor(dIndex));
+      idx = clamp(idx, 1, n);
+    }
+    float lu = (float(idx) + 0.5) / float(n + 2);
+    rgba = lutTexture.sample(lutSampler, float2(lu, 0.5));
+    if (u.lutInfo.w < 1.0) {
+      rgba.a = floor(rgba.a * u.lutInfo.w * 255.0 + 0.5) / 255.0;
+    }
+  } else {
+    int width = max(1, int(u.lutInfo2.x + 0.5));
+    int idx = width;
+    float rounded = round(value);
+    if (fabs(value - rounded) <= 1e-3) {
+      int rel = int(rounded - u.lutInfo3.x);
+      if (rel >= 0 && rel < width) {
+        idx = rel;
+      }
+    }
+    float lu = (float(idx) + 0.5) / float(width + 1);
+    rgba = lutTexture.sample(lutSampler, float2(lu, 0.5));
+    if (u.lutInfo.w < 1.0) {
+      rgba.a = floor(rgba.a * u.lutInfo.w * 255.0 + 0.5) / 255.0;
+    }
+  }
+  rgba.a *= u.sampling.w;
+  return rgba;
 }
 
 fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
@@ -8804,8 +8913,10 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
     constant MPRResliceUniforms& u [[buffer(0)]],
     texture3d<float> volumeTexture [[texture(0)]],
     texture2d<float> lutTexture [[texture(1)]],
+    texture3d<float> warpTexture [[texture(2)]],
     sampler volumeSampler [[sampler(0)]],
-    sampler lutSampler [[sampler(1)]])
+    sampler lutSampler [[sampler(1)]],
+    sampler warpSampler [[sampler(2)]])
 {
   MPRResliceFragmentOut out;
   float2 local = inPosition.xy - u.viewportInfo.xy;
@@ -8819,20 +8930,22 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
   float2 outIdx = float2(float(ix), float(iy));
 
   float4 base4 = u.outputToInput * float4(outIdx, 0.0, 1.0);
-  float3 basePos = base4.xyz / base4.w;
 
-  float4 clip = u.outputIndexToClip * float4(outIdx, 0.0, 1.0);
-  if (clip.w <= 0.0) {
-    discard_fragment();
-  }
-  float depth = clip.z / clip.w;
-  if (depth < 0.0 || depth > 1.0) {
-    discard_fragment();
-  }
-  out.depth = depth;
-
-  if (isClipped(float3(outIdx, 0.0), u.clipPlanes)) {
-    discard_fragment();
+  if (u.quadInfo.x > 0.5) {
+    out.depth = 0.0;
+  } else {
+    float4 clip = u.outputIndexToClip * float4(outIdx, 0.0, 1.0);
+    if (clip.w <= 0.0) {
+      discard_fragment();
+    }
+    float depth = clip.z / clip.w;
+    if (depth < 0.0 || depth > 1.0) {
+      discard_fragment();
+    }
+    out.depth = depth;
+    if (isClipped(float3(outIdx, 0.0), u.clipPlanes)) {
+      discard_fragment();
+    }
   }
 
   int slabCount = max(1, int(u.params.x + 0.5));
@@ -8843,6 +8956,7 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
   float3 dims = u.volumeDims.xyz;
   float3 extentMin = u.textureInfo2.xyz;
   int components = max(1, int(u.textureInfo2.w + 0.5));
+  int borderMode = int(u.outputInfo.w + 0.5);
   float3 lo = extentMin - borderTol;
   float3 hi = extentMin + dims - 1.0 + borderTol;
   if (dims.x <= 1.0) { lo.x = extentMin.x - max(borderTol, 0.5); hi.x = extentMin.x + max(borderTol, 0.5); }
@@ -8861,11 +8975,12 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
     float4 maxVal = float4(-1e30, -1e30, -1e30, -1e30);
     for (int k = 0; k < slabCount; ++k) {
       float s = float(k) - mid;
-      float3 p = basePos + s * u.slabStep.xyz;
-      if (p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z) {
+      float3 p = mprResliceMapPosition(base4, s, u, warpTexture, warpSampler);
+      float3 samplePos;
+      if (!mprResliceSamplePosition(p, extentMin, dims, lo, hi, borderMode, samplePos)) {
         continue;
       }
-      float3 tc = (p - extentMin + 0.5) / dims;
+      float3 tc = (samplePos - extentMin + 0.5) / dims;
       float4 raw = volumeTexture.sample(volumeSampler, tc) * u.textureInfo.x + u.sampling.z;
       float4 val = (raw + float4(u.textureInfo.y)) * scalarScale;
       if (valid == 0) {
@@ -8925,11 +9040,12 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
   float maxVal = -1e30;
   for (int k = 0; k < slabCount; ++k) {
     float s = float(k) - mid;
-    float3 p = basePos + s * u.slabStep.xyz;
-    if (p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z) {
+    float3 p = mprResliceMapPosition(base4, s, u, warpTexture, warpSampler);
+    float3 samplePos;
+    if (!mprResliceSamplePosition(p, extentMin, dims, lo, hi, borderMode, samplePos)) {
       continue;
     }
-    float3 tc = (p - extentMin + 0.5) / dims;
+    float3 tc = (samplePos - extentMin + 0.5) / dims;
     float raw = volumeTexture.sample(volumeSampler, tc).x;
     float val = (raw * u.textureInfo.x + u.sampling.z + u.textureInfo.y) * scalarScale;
     if (valid == 0) {
@@ -8947,6 +9063,9 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
   }
 
   if (valid == 0) {
+    if (u.quadInfo.x > 0.5 && u.quadInfo.y > 0.5) {
+      out.color = mprResliceMapScalarValue(0.0, u, lutTexture, lutSampler);
+    }
     return out;
   }
 
@@ -8966,57 +9085,44 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
     }
   }
 
-  float4 rgba;
-  if (u.lutInfo.x < 0.5) {
-    float t = clamp((value - u.lutInfo.y) / max(u.lutInfo.z - u.lutInfo.y, 1e-20), 0.0, 1.0);
-    float l = floor(t * 255.0 + 0.5) / 255.0;
-    rgba = float4(l, l, l, 1.0);
-  } else if (u.lutInfo.x < 1.5) {
-    float r0 = u.lutInfo.y;
-    float r1 = u.lutInfo.z;
-    float mappedValue = value;
-    float mapR0 = r0;
-    float mapR1 = r1;
-    if (u.lutInfo2.z > 0.5) {
-      float2 logRange;
-      mprLogRange(r0, r1, logRange);
-      mappedValue = mprApplyLog(value, r0, r1, logRange);
-      mapR0 = logRange.x;
-      mapR1 = logRange.y;
-    }
-    int n = max(1, int(u.lutInfo2.x + 0.5));
-    int idx;
-    if (mappedValue < mapR0) {
-      idx = 0;
-    } else if (mappedValue > mapR1) {
-      idx = n + 1;
-    } else {
-      float dIndex = (mappedValue - mapR0) * float(n) / max(mapR1 - mapR0, 1e-20);
-      idx = 1 + int(floor(dIndex));
-      idx = clamp(idx, 1, n);
-    }
-    float lu = (float(idx) + 0.5) / float(n + 2);
-    rgba = lutTexture.sample(lutSampler, float2(lu, 0.5));
-    if (u.lutInfo.w < 1.0) {
-      rgba.a = floor(rgba.a * u.lutInfo.w * 255.0 + 0.5) / 255.0;
-    }
-  } else {
-    int width = max(1, int(u.lutInfo2.x + 0.5));
-    int idx = width;
-    float rounded = round(value);
-    if (fabs(value - rounded) <= 1e-3) {
-      int rel = int(rounded - u.lutInfo3.x);
-      if (rel >= 0 && rel < width) {
-        idx = rel;
-      }
-    }
-    float lu = (float(idx) + 0.5) / float(width + 1);
-    rgba = lutTexture.sample(lutSampler, float2(lu, 0.5));
-    if (u.lutInfo.w < 1.0) {
-      rgba.a = floor(rgba.a * u.lutInfo.w * 255.0 + 0.5) / 255.0;
-    }
-  }
-  rgba.a *= u.sampling.w;
-  out.color = rgba;
+  out.color = mprResliceMapScalarValue(value, u, lutTexture, lutSampler);
   return out;
+}
+
+struct MPRReslicePass2Vertex
+{
+  float4 position;
+  float2 texCoord;
+  float2 outIdx;
+};
+
+struct MPRResliceQuadVertexOut
+{
+  float4 position [[position]];
+  float2 texCoord;
+  float2 outIdx;
+};
+
+vertex MPRResliceQuadVertexOut vertex_mpr_reslice_quad_main(
+    uint vertex_id [[vertex_id]],
+    constant MPRReslicePass2Vertex* vertices [[buffer(0)]])
+{
+  MPRReslicePass2Vertex v = vertices[vertex_id];
+  MPRResliceQuadVertexOut out;
+  out.position = v.position;
+  out.texCoord = v.texCoord;
+  out.outIdx = v.outIdx;
+  return out;
+}
+
+fragment float4 fragment_mpr_reslice_quad_main(
+    MPRResliceQuadVertexOut in [[stage_in]],
+    constant MPRResliceUniforms& u [[buffer(0)]],
+    texture2d<float> resampleTexture [[texture(0)]],
+    sampler resampleSampler [[sampler(0)]])
+{
+  if (isClipped(float3(in.outIdx, 0.0), u.clipPlanes)) {
+    discard_fragment();
+  }
+  return resampleTexture.sample(resampleSampler, in.texCoord);
 }

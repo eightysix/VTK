@@ -1467,6 +1467,12 @@ void vtkImageResliceMapper::UpdatePolygonCoords(vtkRenderer* ren)
 }
 
 //------------------------------------------------------------------------------
+vtkPoints* vtkImageResliceMapper::GetPolygonPoints() const
+{
+  return this->SliceMapper ? this->SliceMapper->GetPoints() : nullptr;
+}
+
+//------------------------------------------------------------------------------
 void vtkImageResliceMapper::PrintSelf(ostream& os, vtkIndent indent)
 {
   this->Superclass::PrintSelf(os, indent);
