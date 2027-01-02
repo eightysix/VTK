@@ -80,7 +80,7 @@ struct MPRResliceUniforms
   simd_float4 lutAbove;    // rgba 0..1
   simd_float4 viewportInfo; // x,y: renderer viewport origin in drawable px; z,w: viewport size
   simd_float4 outputInfo;   // x: outXSize, y: outYSize, z: flipY, w: border mode
-  simd_float4 quadInfo;     // x: pass-1 prepass flag, y: off-screen separate-result background flag
+  simd_float4 quadInfo;     // x: pass-1 prepass flag, y: off-screen separate-result background flag, z: fast affine clamp sample
   simd_float4 textureInfo2; // xyz: input extent minimum, w: number of scalar components
   simd_float4 lutInfo3;     // x: indexed lookup minimum annotation value
   simd_float4 warpScale;    // xyz: pre-transform physical -> warp texture scale; w: enabled
@@ -2052,7 +2052,10 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
   }
   u.outputInfo = simd_make_float4(static_cast<float>(outXSize), static_cast<float>(outYSize),
     1.0f, static_cast<float>(borderMode));
-  u.quadInfo = simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  const bool fastAffineSample = !warpEnabled && borderMode == 0 &&
+    indexMatrix->GetElement(3, 0) == 0.0 && indexMatrix->GetElement(3, 1) == 0.0 &&
+    indexMatrix->GetElement(3, 2) == 0.0 && indexMatrix->GetElement(3, 3) == 1.0;
+  u.quadInfo = simd_make_float4(0.0f, 0.0f, fastAffineSample ? 1.0f : 0.0f, 0.0f);
   u.textureInfo2 = simd_make_float4(static_cast<float>(inputExtent[0]),
     static_cast<float>(inputExtent[2]), static_cast<float>(inputExtent[4]),
     static_cast<float>(components));

@@ -8744,7 +8744,7 @@ struct MPRResliceUniforms {
   float4 lutAbove;
   float4 viewportInfo;  // x,y origin in drawable px; z,w size
   float4 outputInfo;    // x outXSize, y outYSize, z flipY, w borderMode (0 clamp,1 wrap,2 mirror)
-  float4 quadInfo;      // x prepass, y off-screen separate-result background flag
+  float4 quadInfo;      // x prepass, y off-screen separate-result background flag, z fast affine clamp sample
   float4 textureInfo2;  // xyz extentMin, w components
   float4 lutInfo3;      // x indexed lookup minimum annotation value
   float4 warpScale;     // xyz warp texture scale, w enabled
@@ -9038,28 +9038,54 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
   float innerSum = 0.0;
   float minVal = 1e30;
   float maxVal = -1e30;
-  for (int k = 0; k < slabCount; ++k) {
-    float s = float(k) - mid;
-    float3 p = mprResliceMapPosition(base4, s, u, warpTexture, warpSampler);
-    float3 samplePos;
-    if (!mprResliceSamplePosition(p, extentMin, dims, lo, hi, borderMode, samplePos)) {
-      continue;
+  if (u.quadInfo.z > 0.5) {
+    float3 basePos = base4.xyz / base4.w;
+    for (int k = 0; k < slabCount; ++k) {
+      float s = float(k) - mid;
+      float3 p = basePos + s * u.slabStep.xyz;
+      if (p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z) {
+        continue;
+      }
+      float3 tc = (p - extentMin + 0.5) / dims;
+      float raw = volumeTexture.sample(volumeSampler, tc).x;
+      float val = (raw * u.textureInfo.x + u.sampling.z + u.textureInfo.y) * scalarScale;
+      if (valid == 0) {
+        firstVal = val;
+        lastVal = val;
+      } else if (valid == 1) {
+        lastVal = val;
+      } else {
+        innerSum += lastVal;
+        lastVal = val;
+      }
+      valid++;
+      minVal = min(minVal, val);
+      maxVal = max(maxVal, val);
     }
-    float3 tc = (samplePos - extentMin + 0.5) / dims;
-    float raw = volumeTexture.sample(volumeSampler, tc).x;
-    float val = (raw * u.textureInfo.x + u.sampling.z + u.textureInfo.y) * scalarScale;
-    if (valid == 0) {
-      firstVal = val;
-      lastVal = val;
-    } else if (valid == 1) {
-      lastVal = val;
-    } else {
-      innerSum += lastVal;
-      lastVal = val;
+  } else {
+    for (int k = 0; k < slabCount; ++k) {
+      float s = float(k) - mid;
+      float3 p = mprResliceMapPosition(base4, s, u, warpTexture, warpSampler);
+      float3 samplePos;
+      if (!mprResliceSamplePosition(p, extentMin, dims, lo, hi, borderMode, samplePos)) {
+        continue;
+      }
+      float3 tc = (samplePos - extentMin + 0.5) / dims;
+      float raw = volumeTexture.sample(volumeSampler, tc).x;
+      float val = (raw * u.textureInfo.x + u.sampling.z + u.textureInfo.y) * scalarScale;
+      if (valid == 0) {
+        firstVal = val;
+        lastVal = val;
+      } else if (valid == 1) {
+        lastVal = val;
+      } else {
+        innerSum += lastVal;
+        lastVal = val;
+      }
+      valid++;
+      minVal = min(minVal, val);
+      maxVal = max(maxVal, val);
     }
-    valid++;
-    minVal = min(minVal, val);
-    maxVal = max(maxVal, val);
   }
 
   if (valid == 0) {
