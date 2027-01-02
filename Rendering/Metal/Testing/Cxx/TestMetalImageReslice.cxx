@@ -14,6 +14,7 @@
 #include "vtkImageResliceToColors.h"
 #include "vtkImageSlice.h"
 #include "vtkLookupTable.h"
+#include "vtkMatrix4x4.h"
 #include "vtkMetalCamera.h"
 #include "vtkMetalImageResliceMapper.h"
 #include "vtkMetalRenderer.h"
@@ -21,7 +22,10 @@
 #include "vtkObjectFactory.h"
 #include "vtkPlane.h"
 #include "vtkPlaneCollection.h"
+#include "vtkPoints.h"
 #include "vtkRenderer.h"
+#include "vtkThinPlateSplineTransform.h"
+#include "vtkTransform.h"
 #include "vtkImageSliceMapper.h"
 #include "vtkRenderWindow.h"
 #include "vtkUnsignedCharArray.h"
@@ -1249,6 +1253,124 @@ int main(int argc, char* argv[])
     RenderAndCapture(h.renWin, gpu);
     h.RequireGPU(sc.Name);
     Compare(sc.Name, cpu, gpu, 0.2);
+  }
+
+  {
+    auto volume = MakeVolume(72, 64, 40, 1.0, 1.0, 1.25);
+    const double center[3] = { 35.5, 31.5, 24.0 };
+
+    auto makeAxes = [&](double angleZ, double angleX) {
+      vtkNew<vtkMatrix4x4> matrix;
+      vtkNew<vtkTransform> transform;
+      transform->Translate(center[0], center[1], center[2]);
+      transform->RotateZ(angleZ);
+      transform->RotateX(angleX);
+      transform->Translate(-center[0], -center[1], -center[2]);
+      transform->GetMatrix(matrix);
+      return matrix;
+    };
+
+    {
+      Harness h;
+      h.Init(volume, 256, 256);
+      Scenario sc{ "reslice-axes-affine", VTK_IMAGE_SLAB_MAX, 10.0, false, false };
+      h.Configure(sc);
+      vtkNew<vtkMatrix4x4> axes = makeAxes(14.0, 0.0);
+      h.mapper->GetImageReslice()->SetResliceAxes(axes);
+      h.mapper->Modified();
+      Capture cpu, gpu;
+      SetCpuMode(true);
+      RenderAndCapture(h.renWin, cpu);
+      SetCpuMode(false);
+      RenderAndCapture(h.renWin, gpu);
+      h.RequireGPU(sc.Name);
+      Compare(sc.Name, cpu, gpu, 0.2);
+    }
+
+    {
+      Harness h;
+      h.Init(volume, 256, 256);
+      Scenario sc{ "reslice-transform-homogeneous", VTK_IMAGE_SLAB_MEAN, 10.0, false, false };
+      h.Configure(sc);
+      vtkNew<vtkTransform> transform;
+      transform->Translate(center[0], center[1], center[2]);
+      transform->RotateZ(-9.0);
+      transform->RotateX(11.0);
+      transform->Scale(0.95, 0.95, 0.95);
+      transform->Translate(-center[0], -center[1], -center[2]);
+      h.mapper->GetImageReslice()->SetResliceTransform(transform);
+      h.mapper->Modified();
+      Capture cpu, gpu;
+      SetCpuMode(true);
+      RenderAndCapture(h.renWin, cpu);
+      SetCpuMode(false);
+      RenderAndCapture(h.renWin, gpu);
+      h.RequireGPU(sc.Name);
+      Compare(sc.Name, cpu, gpu, 0.2);
+    }
+
+    {
+      Harness h;
+      h.Init(volume, 256, 256);
+      Scenario sc{ "reslice-axes-plus-homogeneous", VTK_IMAGE_SLAB_MAX, 0.0, false, false };
+      h.Configure(sc);
+      vtkNew<vtkMatrix4x4> axes = makeAxes(8.0, 5.0);
+      vtkNew<vtkTransform> transform;
+      transform->Translate(center[0], center[1], center[2]);
+      transform->RotateY(13.0);
+      transform->Translate(-center[0], -center[1], -center[2]);
+      h.mapper->GetImageReslice()->SetResliceAxes(axes);
+      h.mapper->GetImageReslice()->SetResliceTransform(transform);
+      h.mapper->Modified();
+      Capture cpu, gpu;
+      SetCpuMode(true);
+      RenderAndCapture(h.renWin, cpu);
+      SetCpuMode(false);
+      RenderAndCapture(h.renWin, gpu);
+      h.RequireGPU(sc.Name);
+      Compare(sc.Name, cpu, gpu, 0.2);
+    }
+
+    {
+      Harness h;
+      h.Init(volume, 256, 256);
+      Scenario sc{ "reslice-transform-nonlinear-fallback", VTK_IMAGE_SLAB_MAX, 0.0, false, false };
+      h.Configure(sc);
+      vtkNew<vtkPoints> source;
+      source->InsertNextPoint(12.0, 10.0, 8.0);
+      source->InsertNextPoint(60.0, 10.0, 8.0);
+      source->InsertNextPoint(12.0, 54.0, 8.0);
+      source->InsertNextPoint(12.0, 10.0, 40.0);
+      source->InsertNextPoint(60.0, 54.0, 8.0);
+      source->InsertNextPoint(60.0, 10.0, 40.0);
+      source->InsertNextPoint(12.0, 54.0, 40.0);
+      source->InsertNextPoint(60.0, 54.0, 40.0);
+      vtkNew<vtkPoints> target;
+      for (vtkIdType i = 0; i < source->GetNumberOfPoints(); ++i)
+      {
+        double p[3];
+        source->GetPoint(i, p);
+        target->InsertNextPoint(p[0] + 2.0 * std::sin(p[1] * 0.07),
+          p[1] + 1.5 * std::cos(p[2] * 0.11), p[2] + 1.0 * std::sin(p[0] * 0.09));
+      }
+      vtkNew<vtkThinPlateSplineTransform> tps;
+      tps->SetBasisToR();
+      tps->SetSourceLandmarks(source);
+      tps->SetTargetLandmarks(target);
+      h.mapper->GetImageReslice()->SetResliceTransform(tps);
+      h.mapper->Modified();
+      Capture cpu, gpu;
+      SetCpuMode(true);
+      RenderAndCapture(h.renWin, cpu);
+      SetCpuMode(false);
+      RenderAndCapture(h.renWin, gpu);
+      if (h.mapper->GetGPUUsedLastRender())
+      {
+        std::cout << "  GPU PATH USED FOR NONLINEAR TRANSFORM: " << sc.Name << std::endl;
+        gFailed = true;
+      }
+      Compare(sc.Name, cpu, gpu, 0.2);
+    }
   }
 
   // Benchmark: larger volume, 1024x1024, 10mm MIP.

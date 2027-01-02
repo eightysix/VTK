@@ -8732,7 +8732,7 @@ fragment float4 fragment_projected_tetrahedra_main(
 // ---------------------------------------------------------------------------
 struct MPRResliceUniforms {
   float4x4 outputToInput;
-  float4x4 inputIndexToClip;
+  float4x4 outputIndexToClip;
   float4 slabStep;
   float4 volumeDims;
   float4 params;        // x slabCount, y slabMode, z trapezoid, w scalarScale
@@ -8821,7 +8821,7 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
   float4 base4 = u.outputToInput * float4(outIdx, 0.0, 1.0);
   float3 basePos = base4.xyz / base4.w;
 
-  float4 clip = u.inputIndexToClip * float4(basePos, 1.0);
+  float4 clip = u.outputIndexToClip * float4(outIdx, 0.0, 1.0);
   if (clip.w <= 0.0) {
     discard_fragment();
   }
@@ -8831,7 +8831,7 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
   }
   out.depth = depth;
 
-  if (isClipped(basePos, u.clipPlanes)) {
+  if (isClipped(float3(outIdx, 0.0), u.clipPlanes)) {
     discard_fragment();
   }
 

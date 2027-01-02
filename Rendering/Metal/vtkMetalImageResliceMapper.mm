@@ -14,7 +14,9 @@
 #include "vtkDataArray.h"
 #include "vtkImageData.h"
 #include "vtkImageInterpolator.h"
+#include "vtkImageReslice.h"
 #include "vtkImageProperty.h"
+#include "vtkHomogeneousTransform.h"
 #include "vtkImageResliceToColors.h"
 #include "vtkImageSlice.h"
 #include "vtkNew.h"
@@ -56,7 +58,7 @@ struct MPRResliceClipPlanes
 struct MPRResliceUniforms
 {
   simd_float4x4 outputToInput;
-  simd_float4x4 inputIndexToClip;
+  simd_float4x4 outputIndexToClip;
   simd_float4 slabStep;    // xyz: input-index z-axis (includes output spacing[2]); w unused
   simd_float4 volumeDims;  // xyz: dims, w unused
   simd_float4 params;      // x: slabCount, y: slabMode (0 min,1 max,2 mean,3 sum), z: trapezoid, w: scalarScale
@@ -221,6 +223,52 @@ bool IsIdentity3x3(const double d[9])
     {
       return false;
     }
+  }
+  return true;
+}
+
+bool IsFiniteAffineMatrix(const vtkMatrix4x4* m)
+{
+  for (int r = 0; r < 4; ++r)
+  {
+    for (int c = 0; c < 4; ++c)
+    {
+      if (!std::isfinite(m->GetElement(r, c)))
+      {
+        return false;
+      }
+    }
+  }
+  return m->GetElement(3, 0) == 0.0 && m->GetElement(3, 1) == 0.0 &&
+    m->GetElement(3, 2) == 0.0 && m->GetElement(3, 3) == 1.0;
+}
+
+bool BuildAffineResliceTransformMatrix(vtkImageReslice* reslice, vtkMatrix4x4* out)
+{
+  out->Identity();
+  if (vtkMatrix4x4* axes = reslice->GetResliceAxes())
+  {
+    if (!IsFiniteAffineMatrix(axes))
+    {
+      return false;
+    }
+    out->DeepCopy(axes);
+  }
+  if (vtkAbstractTransform* transform = reslice->GetResliceTransform())
+  {
+    vtkHomogeneousTransform* homogeneous = vtkHomogeneousTransform::SafeDownCast(transform);
+    if (!homogeneous)
+    {
+      return false;
+    }
+    vtkMatrix4x4* transformMatrix = homogeneous->GetMatrix();
+    if (!IsFiniteAffineMatrix(transformMatrix))
+    {
+      return false;
+    }
+    vtkNew<vtkMatrix4x4> combined;
+    MultiplyVTK(transformMatrix, out, combined);
+    out->DeepCopy(combined);
   }
   return true;
 }
@@ -513,7 +561,8 @@ bool vtkMetalImageResliceMapper::IsGPUCompatible(vtkRenderer* ren, vtkImageSlice
       return false;
     }
   }
-  if (this->ImageReslice->GetResliceAxes() || this->ImageReslice->GetResliceTransform())
+  vtkNew<vtkMatrix4x4> resliceTransformMatrix;
+  if (!BuildAffineResliceTransformMatrix(this->ImageReslice, resliceTransformMatrix))
   {
     return false;
   }
@@ -743,31 +792,20 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
     }
     outMatrix->Element[i][3] = outOrigin[i];
   }
+  vtkNew<vtkMatrix4x4> resliceTransformMatrix;
+  if (!BuildAffineResliceTransformMatrix(this->ImageReslice, resliceTransformMatrix))
+  {
+    return false;
+  }
+  vtkNew<vtkMatrix4x4> transformedOutMatrix;
+  MultiplyVTK(resliceTransformMatrix, outMatrix, transformedOutMatrix);
   vtkNew<vtkMatrix4x4> indexMatrix;
-  MultiplyVTK(inMatrix, outMatrix, indexMatrix);
+  MultiplyVTK(inMatrix, transformedOutMatrix, indexMatrix);
 
-  // World transform for depth: clip = VP * propMatrix * inputIndexToData * index.
-  vtkNew<vtkMatrix4x4> indexToData;
-  for (int i = 0; i < 4; ++i)
-  {
-    for (int j = 0; j < 4; ++j)
-    {
-      indexToData->Element[i][j] = 0.0;
-    }
-  }
-  for (int r = 0; r < 3; ++r)
-  {
-    for (int c = 0; c < 3; ++c)
-    {
-      indexToData->Element[r][c] = direction[3 * r + c] * spacing[c];
-    }
-    indexToData->Element[r][3] = origin[r];
-  }
-  indexToData->Element[3][3] = 1.0;
   vtkNew<vtkMatrix4x4> propMatrix;
   prop->GetMatrix(propMatrix);
-  vtkNew<vtkMatrix4x4> indexToWorld;
-  MultiplyVTK(propMatrix, indexToData, indexToWorld);
+  vtkNew<vtkMatrix4x4> outputIndexToWorld;
+  MultiplyVTK(propMatrix, outMatrix, outputIndexToWorld);
 
   float vp[16];
   vtkMetalCamera* metalCamera = vtkMetalCamera::SafeDownCast(ren->GetActiveCamera());
@@ -809,9 +847,9 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
   }
   simd_float4x4 vpSimd;
   memcpy(&vpSimd, vp, sizeof(vp));
-  simd_float4x4 indexToWorldSimd;
-  CopyVTKToSimdColumnMajor(indexToWorld, indexToWorldSimd);
-  simd_float4x4 inputIndexToClipSimd = MultiplySimd(vpSimd, indexToWorldSimd);
+  simd_float4x4 outputIndexToWorldSimd;
+  CopyVTKToSimdColumnMajor(outputIndexToWorld, outputIndexToWorldSimd);
+  simd_float4x4 outputIndexToClipSimd = MultiplySimd(vpSimd, outputIndexToWorldSimd);
   simd_float4x4 outputToInputSimd;
   CopyVTKToSimdColumnMajor(indexMatrix, outputToInputSimd);
 
@@ -1471,7 +1509,7 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
   MPRResliceUniforms u;
   memset(&u, 0, sizeof(u));
   u.outputToInput = outputToInputSimd;
-  u.inputIndexToClip = inputIndexToClipSimd;
+  u.outputIndexToClip = outputIndexToClipSimd;
   u.slabStep = simd_make_float4(
     static_cast<float>(indexMatrix->GetElement(0, 2)),
     static_cast<float>(indexMatrix->GetElement(1, 2)),
@@ -1524,23 +1562,23 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
       double originW[3], normalW[3];
       plane->GetOrigin(originW);
       plane->GetNormal(normalW);
-      double normalI[3] = { 0.0, 0.0, 0.0 };
+      double normalO[3] = { 0.0, 0.0, 0.0 };
       double offset = 0.0;
       for (int r = 0; r < 3; ++r)
       {
         for (int c = 0; c < 3; ++c)
         {
-          normalI[c] += indexToWorld->GetElement(r, c) * normalW[r];
+          normalO[c] += outputIndexToWorld->GetElement(r, c) * normalW[r];
         }
-        offset += indexToWorld->GetElement(r, 3) * normalW[r];
+        offset += outputIndexToWorld->GetElement(r, 3) * normalW[r];
       }
       offset -= normalW[0] * originW[0] + normalW[1] * originW[1] + normalW[2] * originW[2];
       const double norm =
-        std::sqrt(normalI[0] * normalI[0] + normalI[1] * normalI[1] + normalI[2] * normalI[2]);
+        std::sqrt(normalO[0] * normalO[0] + normalO[1] * normalO[1] + normalO[2] * normalO[2]);
       if (norm > 1e-12)
       {
-        clip.planes[n] = simd_make_float4(static_cast<float>(normalI[0] / norm),
-          static_cast<float>(normalI[1] / norm), static_cast<float>(normalI[2] / norm),
+        clip.planes[n] = simd_make_float4(static_cast<float>(normalO[0] / norm),
+          static_cast<float>(normalO[1] / norm), static_cast<float>(normalO[2] / norm),
           static_cast<float>(offset / norm));
         ++n;
       }
