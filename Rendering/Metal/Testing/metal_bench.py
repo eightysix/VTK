@@ -4,7 +4,8 @@
 The default `standard` profile includes the volume-raycast matrix below plus
 poly-data mapper scenes: the `CpxGeom*`/`CpxPoint*`/`CpxCell*`/`CpxActor*`
 complexity scenes, the composite/glyph/2D/texture mapper scenes, and the
-reslice MPR scenes (`vtkImageResliceMapper`, Metal GPU vs GL CPU). The `quick`
+reslice MPR scenes (`vtkImageResliceMapper`, Metal GPU vs GL CPU, covering
+MIP/mean/MinIP slabs and oblique/axial/coronal/sagittal orientations). The `quick`
 profile remains the 1024 volume subset.
 
 The volume cases mirror the latest canonical measurements: the Sep 5 2026
@@ -246,6 +247,50 @@ def _reslice_cases() -> list[Case]:
               env={"VTK_METAL_TEST_RESLICE_TYPE": "uint16"},
               flags=("--reslice",), doc_ms=1.91, doc_ratio=0.031,
               note="MPR 10 mm MIP, 512x512x160 uint16"),
+        # Slab modes and camera-facing orientations: same volume geometry,
+        # varying the per-sample work (mean/min) and the 3D texture access
+        # pattern along the patient axes.
+        _case("reslice-1024-float-mean", "ResliceMPR1024", "-", 1024,
+              env={"VTK_METAL_TEST_RESLICE_TYPE": "float",
+                   "VTK_METAL_TEST_RESLICE_SLAB": "mean"},
+              flags=("--reslice",), doc_ms=1.12, doc_ratio=0.036,
+              note="MPR 10 mm mean, oblique"),
+        _case("reslice-1024-float-mean-20mm", "ResliceMPR1024", "-", 1024,
+              env={"VTK_METAL_TEST_RESLICE_TYPE": "float",
+                   "VTK_METAL_TEST_RESLICE_SLAB": "mean",
+                   "VTK_METAL_TEST_RESLICE_THICKNESS": "20"},
+              flags=("--reslice",), doc_ms=1.43, doc_ratio=0.027,
+              note="MPR 20 mm mean, oblique"),
+        _case("reslice-1024-float-min", "ResliceMPR1024", "-", 1024,
+              env={"VTK_METAL_TEST_RESLICE_TYPE": "float",
+                   "VTK_METAL_TEST_RESLICE_SLAB": "min"},
+              flags=("--reslice",), doc_ms=1.04, doc_ratio=0.033,
+              note="MPR 10 mm MinIP, oblique"),
+        _case("reslice-1024-uint16-mean", "ResliceMPR1024", "-", 1024,
+              env={"VTK_METAL_TEST_RESLICE_TYPE": "uint16",
+                   "VTK_METAL_TEST_RESLICE_SLAB": "mean"},
+              flags=("--reslice",), doc_ms=1.04, doc_ratio=0.034,
+              note="MPR 10 mm mean, 256x256x160 uint16"),
+        _case("reslice-1024-float-axial", "ResliceMPR1024", "-", 1024,
+              env={"VTK_METAL_TEST_RESLICE_TYPE": "float",
+                   "VTK_METAL_TEST_RESLICE_ORIENTATION": "axial"},
+              flags=("--reslice",), doc_ms=1.25, doc_ratio=0.041,
+              note="MPR 10 mm MIP, axial"),
+        _case("reslice-1024-float-coronal", "ResliceMPR1024", "-", 1024,
+              env={"VTK_METAL_TEST_RESLICE_TYPE": "float",
+                   "VTK_METAL_TEST_RESLICE_ORIENTATION": "coronal"},
+              flags=("--reslice",), doc_ms=1.03, doc_ratio=0.035,
+              note="MPR 10 mm MIP, coronal"),
+        _case("reslice-1024-float-sagittal", "ResliceMPR1024", "-", 1024,
+              env={"VTK_METAL_TEST_RESLICE_TYPE": "float",
+                   "VTK_METAL_TEST_RESLICE_ORIENTATION": "sagittal"},
+              flags=("--reslice",), doc_ms=1.15, doc_ratio=0.038,
+              note="MPR 10 mm MIP, sagittal"),
+        _case("reslice-2048-float-axial", "ResliceMPR2048", "-", 2048, height=1536,
+              env={"VTK_METAL_TEST_RESLICE_TYPE": "float",
+                   "VTK_METAL_TEST_RESLICE_ORIENTATION": "axial"},
+              flags=("--reslice",), doc_ms=2.33, doc_ratio=0.028,
+              note="MPR 10 mm MIP, 512x512x160 float, axial"),
     ]
 
 

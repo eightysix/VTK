@@ -258,8 +258,10 @@ const SceneSpec kBenchScenes[] = {
 
 // Reslice MPR scenes, registered behind --reslice so the canonical --bench
 // table is unchanged unless the flag is passed. Sized to mirror the standalone
-// TestMetalImageReslice benchmark cases; VTK_METAL_TEST_RESLICE_TYPE selects
-// float/uint16/uint8.
+// TestMetalImageReslice benchmark cases. VTK_METAL_TEST_RESLICE_TYPE selects
+// float/uint16/uint8, VTK_METAL_TEST_RESLICE_SLAB selects the slab mode,
+// VTK_METAL_TEST_RESLICE_THICKNESS the slab thickness, and
+// VTK_METAL_TEST_RESLICE_ORIENTATION the camera-facing slice orientation.
 const SceneSpec kResliceScenes[] = {
   { "ResliceMPR1024", [](vtkRenderer* r, vtkMetalScenes::BackendKind b) {
       vtkMetalScenes::BuildResliceMPRScene(r, b, 256, 256, 160, 0.8, 0.8, 1.0);

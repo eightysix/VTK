@@ -903,8 +903,12 @@ inline void BuildImageSizeScene(vtkRenderer* renderer, BackendKind b, int dim)
 // vtkMetalImageResliceMapper for the Metal backend and the CPU
 // vtkImageResliceMapper for the OpenGL backend, so the GL/Metal timing ratio
 // measures the GPU reslice path against the CPU path. The scene mirrors the
-// standalone TestMetalImageReslice benchmark (camera-facing MPR, 10 mm MIP).
-// VTK_METAL_TEST_RESLICE_TYPE selects float (default), uint16 or uint8.
+// standalone TestMetalImageReslice benchmark (camera-facing MPR).
+// Environment:
+//   VTK_METAL_TEST_RESLICE_TYPE        float (default), uint16 or uint8
+//   VTK_METAL_TEST_RESLICE_SLAB        max/mip (default), min/minip, mean, sum
+//   VTK_METAL_TEST_RESLICE_THICKNESS   slab thickness mm (default 10)
+//   VTK_METAL_TEST_RESLICE_ORIENTATION oblique (default), axial, coronal, sagittal
 inline std::string ResliceScalarTypeName()
 {
   const char* env = std::getenv("VTK_METAL_TEST_RESLICE_TYPE");
@@ -921,6 +925,64 @@ inline std::string ResliceScalarTypeName()
     }
   }
   return "float";
+}
+
+inline int ResliceSlabMode()
+{
+  const char* env = std::getenv("VTK_METAL_TEST_RESLICE_SLAB");
+  const std::string value = env ? env : "";
+  if (value == "min" || value == "minip")
+  {
+    return VTK_IMAGE_SLAB_MIN;
+  }
+  if (value == "mean" || value == "avg" || value == "average")
+  {
+    return VTK_IMAGE_SLAB_MEAN;
+  }
+  if (value == "sum")
+  {
+    return VTK_IMAGE_SLAB_SUM;
+  }
+  return VTK_IMAGE_SLAB_MAX;
+}
+
+inline double ResliceSlabThickness()
+{
+  const char* env = std::getenv("VTK_METAL_TEST_RESLICE_THICKNESS");
+  if (env)
+  {
+    const double value = std::atof(env);
+    if (value > 0.0)
+    {
+      return value;
+    }
+  }
+  return 10.0;
+}
+
+struct ResliceOrientation
+{
+  double dir[3];
+  double up[3];
+};
+
+inline ResliceOrientation ResliceCameraOrientation()
+{
+  const char* env = std::getenv("VTK_METAL_TEST_RESLICE_ORIENTATION");
+  const std::string value = env ? env : "";
+  if (value == "axial" || value == "ax")
+  {
+    return { { 0.0, 0.0, 1.0 }, { 0.0, 1.0, 0.0 } };
+  }
+  if (value == "coronal" || value == "cor")
+  {
+    return { { 0.0, 1.0, 0.0 }, { 0.0, 0.0, 1.0 } };
+  }
+  if (value == "sagittal" || value == "sag")
+  {
+    return { { 1.0, 0.0, 0.0 }, { 0.0, 0.0, 1.0 } };
+  }
+  return { { 0.32, -0.47, 0.82 }, { 0.15, 0.85, 0.25 } };
 }
 
 inline vtkSmartPointer<vtkImageData> CreateResliceVolume(int nx, int ny, int nz,
@@ -1017,8 +1079,8 @@ inline void BuildResliceMPRScene(vtkRenderer* renderer, BackendKind b, int nx, i
   mapper->AutoAdjustImageQualityOff();
   mapper->SeparateWindowLevelOperationOff();
   mapper->ResampleToScreenPixelsOn();
-  mapper->SetSlabType(VTK_IMAGE_SLAB_MAX);
-  mapper->SetSlabThickness(10.0);
+  mapper->SetSlabType(ResliceSlabMode());
+  mapper->SetSlabThickness(ResliceSlabThickness());
   mapper->SetSlabSampleFactor(1);
   mapper->SetImageSampleFactor(1);
   mapper->SetInterpolator(nullptr);
@@ -1039,7 +1101,8 @@ inline void BuildResliceMPRScene(vtkRenderer* renderer, BackendKind b, int nx, i
   volume->GetBounds(bounds);
   const double center[3] = { 0.5 * (bounds[0] + bounds[1]), 0.5 * (bounds[2] + bounds[3]),
     0.5 * (bounds[4] + bounds[5]) };
-  const double dir[3] = { 0.32, -0.47, 0.82 };
+  const ResliceOrientation orientation = ResliceCameraOrientation();
+  const double* dir = orientation.dir;
   const double norm = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
   const double maxExtent = std::max(
     { bounds[1] - bounds[0], bounds[3] - bounds[2], bounds[5] - bounds[4] });
@@ -1048,7 +1111,7 @@ inline void BuildResliceMPRScene(vtkRenderer* renderer, BackendKind b, int nx, i
   camera->SetFocalPoint(center);
   camera->SetPosition(center[0] + dir[0] / norm * dist, center[1] + dir[1] / norm * dist,
     center[2] + dir[2] / norm * dist);
-  camera->SetViewUp(0.15, 0.85, 0.25);
+  camera->SetViewUp(orientation.up[0], orientation.up[1], orientation.up[2]);
   camera->SetParallelScale(0.52 * maxExtent);
   renderer->ResetCameraClippingRange();
 }
