@@ -22,8 +22,10 @@
 #define TestMetalScenes_h
 
 #include <algorithm>
-#include <iostream>
+#include <cmath>
 #include <cstdlib>
+#include <iostream>
+#include <string>
 
 #include "vtkActor.h"
 #include "vtkActor2D.h"
@@ -50,6 +52,7 @@
 #include "vtkImageMapper.h"
 #include "vtkImagePermute.h"
 #include "vtkImageProperty.h"
+#include "vtkImageResliceMapper.h"
 #include "vtkImageShiftScale.h"
 #include "vtkImageSlice.h"
 #include "vtkImageSliceMapper.h"
@@ -893,6 +896,161 @@ inline void BuildImageSizeScene(vtkRenderer* renderer, BackendKind b, int dim)
   actor->SetMapper(mapper);
   actor->SetPosition(0, 0);
   renderer->AddActor(actor);
+}
+
+// Reslice MPR benchmarks: synthetic CT-like volume rendered through
+// vtkImageResliceMapper. The object factory resolves the mapper to
+// vtkMetalImageResliceMapper for the Metal backend and the CPU
+// vtkImageResliceMapper for the OpenGL backend, so the GL/Metal timing ratio
+// measures the GPU reslice path against the CPU path. The scene mirrors the
+// standalone TestMetalImageReslice benchmark (camera-facing MPR, 10 mm MIP).
+// VTK_METAL_TEST_RESLICE_TYPE selects float (default), uint16 or uint8.
+inline std::string ResliceScalarTypeName()
+{
+  const char* env = std::getenv("VTK_METAL_TEST_RESLICE_TYPE");
+  if (env)
+  {
+    std::string value(env);
+    if (value == "uint16" || value == "u16" || value == "ushort")
+    {
+      return "uint16";
+    }
+    if (value == "uint8" || value == "u8" || value == "uchar")
+    {
+      return "uint8";
+    }
+  }
+  return "float";
+}
+
+inline vtkSmartPointer<vtkImageData> CreateResliceVolume(int nx, int ny, int nz,
+  double sx, double sy, double sz, const std::string& scalarType)
+{
+  static vtkSmartPointer<vtkImageData> cached;
+  static std::string cachedKey;
+  const std::string key = std::to_string(nx) + "x" + std::to_string(ny) + "x" +
+    std::to_string(nz) + "/" + std::to_string(sx) + "," + std::to_string(sy) + "," +
+    std::to_string(sz) + "/" + scalarType;
+  if (cached && cachedKey == key)
+  {
+    return cached;
+  }
+
+  vtkNew<vtkImageData> image;
+  image->SetDimensions(nx, ny, nz);
+  image->SetSpacing(sx, sy, sz);
+  image->SetOrigin(0.0, 0.0, 0.0);
+  if (scalarType == "uint16")
+  {
+    image->AllocateScalars(VTK_UNSIGNED_SHORT, 1);
+    unsigned short* ptr = static_cast<unsigned short*>(image->GetScalarPointer());
+    for (int z = 0; z < nz; ++z)
+    {
+      for (int y = 0; y < ny; ++y)
+      {
+        for (int x = 0; x < nx; ++x)
+        {
+          const double v = 400.0 + 250.0 * std::sin(x * 0.17 + z * 0.11) +
+            180.0 * std::cos(y * 0.13 - z * 0.07) + 90.0 * std::sin((x + y) * 0.31);
+          const double clamped = std::max(0.0, std::min(1000.0, v));
+          ptr[(z * ny + y) * nx + x] = static_cast<unsigned short>(clamped * 65535.0 / 1000.0);
+        }
+      }
+    }
+  }
+  else if (scalarType == "uint8")
+  {
+    image->AllocateScalars(VTK_UNSIGNED_CHAR, 1);
+    unsigned char* ptr = static_cast<unsigned char*>(image->GetScalarPointer());
+    for (int z = 0; z < nz; ++z)
+    {
+      for (int y = 0; y < ny; ++y)
+      {
+        for (int x = 0; x < nx; ++x)
+        {
+          const double v = 400.0 + 250.0 * std::sin(x * 0.17 + z * 0.11) +
+            180.0 * std::cos(y * 0.13 - z * 0.07) + 90.0 * std::sin((x + y) * 0.31);
+          const double clamped = std::max(0.0, std::min(1000.0, v));
+          ptr[(z * ny + y) * nx + x] = static_cast<unsigned char>(clamped * 255.0 / 1000.0);
+        }
+      }
+    }
+  }
+  else
+  {
+    image->AllocateScalars(VTK_FLOAT, 1);
+    float* ptr = static_cast<float*>(image->GetScalarPointer());
+    for (int z = 0; z < nz; ++z)
+    {
+      for (int y = 0; y < ny; ++y)
+      {
+        for (int x = 0; x < nx; ++x)
+        {
+          const double v = 400.0 + 250.0 * std::sin(x * 0.17 + z * 0.11) +
+            180.0 * std::cos(y * 0.13 - z * 0.07) + 90.0 * std::sin((x + y) * 0.31);
+          const double clamped = std::max(0.0, std::min(1000.0, v));
+          ptr[(z * ny + y) * nx + x] = static_cast<float>(clamped);
+        }
+      }
+    }
+  }
+  cached = image;
+  cachedKey = key;
+  return cached;
+}
+
+inline void BuildResliceMPRScene(vtkRenderer* renderer, BackendKind b, int nx, int ny, int nz,
+  double sx, double sy, double sz)
+{
+  renderer->SetBackground(0.0, 0.0, 0.0);
+  const std::string scalarType = ResliceScalarTypeName();
+  const double scalarMax = scalarType == "uint8" ? 255.0 : (scalarType == "uint16" ? 65535.0 : 1000.0);
+  vtkSmartPointer<vtkImageData> volume =
+    CreateResliceVolume(nx, ny, nz, sx, sy, sz, scalarType);
+
+  vtkSmartPointer<vtkImageResliceMapper> mapper = vtkSmartPointer<vtkImageResliceMapper>::New();
+  mapper->SetInputData(volume);
+  mapper->SliceFacesCameraOn();
+  mapper->SliceAtFocalPointOn();
+  mapper->BorderOff();
+  mapper->JumpToNearestSliceOff();
+  mapper->AutoAdjustImageQualityOff();
+  mapper->SeparateWindowLevelOperationOff();
+  mapper->ResampleToScreenPixelsOn();
+  mapper->SetSlabType(VTK_IMAGE_SLAB_MAX);
+  mapper->SetSlabThickness(10.0);
+  mapper->SetSlabSampleFactor(1);
+  mapper->SetImageSampleFactor(1);
+  mapper->SetInterpolator(nullptr);
+
+  vtkNew<vtkImageProperty> property;
+  property->SetInterpolationTypeToLinear();
+  property->SetColorWindow(scalarMax * 0.9);
+  property->SetColorLevel(scalarMax * 0.5);
+
+  vtkNew<vtkImageSlice> slice;
+  slice->SetMapper(mapper);
+  slice->SetProperty(property);
+  renderer->AddViewProp(slice);
+
+  vtkSmartPointer<vtkCamera> camera = NewCamera(b);
+  renderer->SetActiveCamera(camera);
+  double bounds[6];
+  volume->GetBounds(bounds);
+  const double center[3] = { 0.5 * (bounds[0] + bounds[1]), 0.5 * (bounds[2] + bounds[3]),
+    0.5 * (bounds[4] + bounds[5]) };
+  const double dir[3] = { 0.32, -0.47, 0.82 };
+  const double norm = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+  const double maxExtent = std::max(
+    { bounds[1] - bounds[0], bounds[3] - bounds[2], bounds[5] - bounds[4] });
+  const double dist = 4.0 * maxExtent;
+  camera->ParallelProjectionOn();
+  camera->SetFocalPoint(center);
+  camera->SetPosition(center[0] + dir[0] / norm * dist, center[1] + dir[1] / norm * dist,
+    center[2] + dir[2] / norm * dist);
+  camera->SetViewUp(0.15, 0.85, 0.25);
+  camera->SetParallelScale(0.52 * maxExtent);
+  renderer->ResetCameraClippingRange();
 }
 
 // TestMetalTexture: a plane textured with a 64x64 checkerboard image.

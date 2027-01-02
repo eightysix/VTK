@@ -3,7 +3,8 @@
 
 The default `standard` profile includes the volume-raycast matrix below plus
 poly-data mapper scenes: the `CpxGeom*`/`CpxPoint*`/`CpxCell*`/`CpxActor*`
-complexity scenes and the composite/glyph/2D/texture mapper scenes. The `quick`
+complexity scenes, the composite/glyph/2D/texture mapper scenes, and the
+reslice MPR scenes (`vtkImageResliceMapper`, Metal GPU vs GL CPU). The `quick`
 profile remains the 1024 volume subset.
 
 The volume cases mirror the latest canonical measurements: the Sep 5 2026
@@ -87,6 +88,9 @@ SOURCE_FILES = [
     REPO / "Rendering/Metal/Shaders/MetalShaders.metal",
     REPO / "Rendering/Metal/vtkMetalGPUVolumeRayCastMapper.mm",
     REPO / "Rendering/Metal/vtkMetalPolyDataMapper.mm",
+    REPO / "Rendering/Metal/vtkMetalImageResliceMapper.mm",
+    REPO / "Rendering/Metal/Testing/Cxx/TestMetalScenes.h",
+    REPO / "Rendering/Metal/Testing/Cxx/TestMetalGLVisualComparison.cxx",
     REPO / "Rendering/Metal/BlueNoise64.h",
 ]
 
@@ -118,6 +122,7 @@ class Case:
     note: str = ""
     height: Optional[int] = None
     complexity: bool = False
+    flags: tuple[str, ...] = ()
 
     def env_dict(self) -> dict[str, str]:
         return dict(self.env)
@@ -135,6 +140,7 @@ def _case(
     note: str = "",
     height: Optional[int] = None,
     complexity: bool = False,
+    flags: tuple[str, ...] = (),
 ) -> Case:
     return Case(
         name=name,
@@ -148,6 +154,7 @@ def _case(
         note=note,
         height=height,
         complexity=complexity,
+        flags=tuple(flags),
     )
 
 
@@ -217,6 +224,31 @@ def _poly_cases() -> list[Case]:
     return out
 
 
+def _reslice_cases() -> list[Case]:
+    return [
+        _case("reslice-1024-float", "ResliceMPR1024", "-", 1024,
+              env={"VTK_METAL_TEST_RESLICE_TYPE": "float"},
+              flags=("--reslice",), doc_ms=0.99, doc_ratio=0.032,
+              note="MPR 10 mm MIP, 256x256x160 float"),
+        _case("reslice-1024-uint16", "ResliceMPR1024", "-", 1024,
+              env={"VTK_METAL_TEST_RESLICE_TYPE": "uint16"},
+              flags=("--reslice",), doc_ms=1.09, doc_ratio=0.035,
+              note="MPR 10 mm MIP, 256x256x160 uint16"),
+        _case("reslice-1024-uint8", "ResliceMPR1024", "-", 1024,
+              env={"VTK_METAL_TEST_RESLICE_TYPE": "uint8"},
+              flags=("--reslice",), doc_ms=0.98, doc_ratio=0.030,
+              note="MPR 10 mm MIP, 256x256x160 uint8"),
+        _case("reslice-2048-float", "ResliceMPR2048", "-", 2048, height=1536,
+              env={"VTK_METAL_TEST_RESLICE_TYPE": "float"},
+              flags=("--reslice",), doc_ms=1.97, doc_ratio=0.032,
+              note="MPR 10 mm MIP, 512x512x160 float"),
+        _case("reslice-2048-uint16", "ResliceMPR2048", "-", 2048, height=1536,
+              env={"VTK_METAL_TEST_RESLICE_TYPE": "uint16"},
+              flags=("--reslice",), doc_ms=1.91, doc_ratio=0.031,
+              note="MPR 10 mm MIP, 512x512x160 uint16"),
+    ]
+
+
 def _cases_standard() -> list[Case]:
     out = _cases_quick()
     out += [
@@ -237,6 +269,7 @@ def _cases_standard() -> list[Case]:
               requires="dicom", doc_ms=15.8, note="post-cull auto-X (094 ref 15.8)"),
     ]
     out += _poly_cases()
+    out += _reslice_cases()
     return out
 
 
@@ -433,6 +466,8 @@ def _run_case(case: Case, binary: Path, args: argparse.Namespace,
         ]
         if case.complexity:
             cmd += ["--complexity"]
+        if case.flags:
+            cmd += list(case.flags)
         if args.metal_only:
             cmd += ["--backend", "metal"]
         if case.requires == "dicom" and dicom is not None:
@@ -462,6 +497,7 @@ def _run_case(case: Case, binary: Path, args: argparse.Namespace,
         "size": case.size,
         "height": case.height or case.size,
         "env": case.env_dict(),
+        "flags": list(case.flags),
         "doc_ms": case.doc_ms,
         "doc_ratio": case.doc_ratio,
         "doc_note": case.note,

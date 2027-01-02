@@ -10,7 +10,7 @@
 // Usage:
 //   vtkMetalGLVisualComparison [--out <dir>] [--threshold <value>]
 //     [--scene <name>] [--backend gl|metal] [--bench] [--frames <n>] [--reps <n>]
-//     [--complexity] [--perframe] [--gpu-mem] [--host-mem]
+//     [--complexity] [--reslice] [--perframe] [--gpu-mem] [--host-mem]
 //
 // The default output directory is "visual_compare" under the current working
 // directory. When --threshold is given, the process exits non-zero if any
@@ -38,6 +38,10 @@
 // volume size). These are bench-only and do not participate in the visual
 // comparison, so the canonical --bench table is unchanged unless the flag is
 // passed.
+//
+// --reslice additionally benchmarks the kResliceScenes MPR reslice scenes
+// (vtkImageResliceMapper; Metal GPU vs OpenGL CPU). These are bench-only too
+// and are selected by Rendering/Metal/Testing/metal_bench.py's reslice cases.
 //
 // --perframe prints every timed frame's ms, for diagnosing transient empty
 // frames (near-zero ms) in the timed loop.
@@ -250,6 +254,19 @@ const SceneSpec kBenchScenes[] = {
   { "CpxImg2048", [](vtkRenderer* r, vtkMetalScenes::BackendKind b) {
       vtkMetalScenes::BuildImageSizeScene(r, b, 2048);
     }, 2048, 2048 },
+};
+
+// Reslice MPR scenes, registered behind --reslice so the canonical --bench
+// table is unchanged unless the flag is passed. Sized to mirror the standalone
+// TestMetalImageReslice benchmark cases; VTK_METAL_TEST_RESLICE_TYPE selects
+// float/uint16/uint8.
+const SceneSpec kResliceScenes[] = {
+  { "ResliceMPR1024", [](vtkRenderer* r, vtkMetalScenes::BackendKind b) {
+      vtkMetalScenes::BuildResliceMPRScene(r, b, 256, 256, 160, 0.8, 0.8, 1.0);
+    }, 1024, 1024 },
+  { "ResliceMPR2048", [](vtkRenderer* r, vtkMetalScenes::BackendKind b) {
+      vtkMetalScenes::BuildResliceMPRScene(r, b, 512, 512, 160, 0.8, 0.8, 0.8);
+    }, 2048, 1536 },
 };
 
 // Render one scene with one backend and write an RGB PNG. Returns the image.
@@ -504,6 +521,7 @@ int main(int argc, char* argv[])
   int benchReps = 1;
   int warmupFrames = 0;
   bool complexity = false;
+  bool reslice = false;
   int sizeW = 0;
   int sizeH = 0;
   for (int i = 1; i < argc; ++i)
@@ -556,6 +574,10 @@ int main(int argc, char* argv[])
     else if (arg == "--complexity")
     {
       complexity = true;
+    }
+    else if (arg == "--reslice")
+    {
+      reslice = true;
     }
     else if (arg == "--size" && i + 1 < argc)
     {
@@ -705,6 +727,10 @@ int main(int argc, char* argv[])
     if (complexity)
     {
       benchScenes.insert(benchScenes.end(), std::begin(kBenchScenes), std::end(kBenchScenes));
+    }
+    if (reslice)
+    {
+      benchScenes.insert(benchScenes.end(), std::begin(kResliceScenes), std::end(kResliceScenes));
     }
     if (sizeW > 0 && sizeH > 0)
     {
