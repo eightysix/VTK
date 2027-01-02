@@ -399,8 +399,20 @@ public:
   int CachedScalarType = -1;
   int CachedScalarComponents = 0;
   void* CachedScalarPointer = nullptr;
+  MTLPixelFormat VolumeTextureFormat = MTLPixelFormatInvalid;
   float ScalarBias = 0.0f;
   float ScalarScale = 1.0f;
+  std::vector<unsigned char> StagingU8;
+  std::vector<unsigned short> StagingU16;
+  std::vector<float> StagingFloat;
+  struct StagingSlot
+  {
+    id<MTLBuffer> Buffer = nil;
+    id<MTLCommandBuffer> Command = nil;
+    NSUInteger Capacity = 0;
+  };
+  StagingSlot StagingRing[3];
+  int NextStagingSlot = 0;
 
   vtkScalarsToColors* CachedLut = nullptr;
   vtkMTimeType CachedLutMTime = 0;
@@ -894,6 +906,21 @@ public:
     this->CachedScalarType = -1;
     this->CachedScalarComponents = 0;
     this->CachedScalarPointer = nullptr;
+    this->VolumeTextureFormat = MTLPixelFormatInvalid;
+    std::vector<unsigned char>().swap(this->StagingU8);
+    std::vector<unsigned short>().swap(this->StagingU16);
+    std::vector<float>().swap(this->StagingFloat);
+    for (int i = 0; i < 3; ++i)
+    {
+      if (this->StagingRing[i].Command)
+      {
+        [this->StagingRing[i].Command release];
+        this->StagingRing[i].Command = nil;
+      }
+      vtkMetalMRC::ReleaseAndNil(this->StagingRing[i].Buffer);
+      this->StagingRing[i].Capacity = 0;
+    }
+    this->NextStagingSlot = 0;
     this->CachedLut = nullptr;
     this->CachedLutMTime = 0;
     this->CachedLutColors = 0;
@@ -1338,9 +1365,12 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
   {
     const size_t voxelCount =
       static_cast<size_t>(dims[0]) * static_cast<size_t>(dims[1]) * static_cast<size_t>(dims[2]);
-    std::vector<unsigned char> stagingU8;
-    std::vector<unsigned short> stagingU16;
-    std::vector<float> stagingFloat;
+    // Keep the conversion buffers across slices: 2D scrolling uploads a new
+    // scalar array every frame with identical dimensions, so reusing the
+    // vectors avoids a fresh allocation and zero-fill per frame.
+    std::vector<unsigned char>& stagingU8 = this->Internals->StagingU8;
+    std::vector<unsigned short>& stagingU16 = this->Internals->StagingU16;
+    std::vector<float>& stagingFloat = this->Internals->StagingFloat;
     MTLPixelFormat format = MTLPixelFormatR32Float;
     size_t bytesPerPixel = sizeof(float);
     float bias = 0.0f;
@@ -1581,45 +1611,108 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
       }
     }
 
-    MTLTextureDescriptor* desc = [[MTLTextureDescriptor alloc] init];
-    desc.textureType = MTLTextureType3D;
-    desc.pixelFormat = format;
-    desc.width = static_cast<NSUInteger>(dims[0]);
-    desc.height = static_cast<NSUInteger>(dims[1]);
-    desc.depth = static_cast<NSUInteger>(dims[2]);
-    desc.mipmapLevelCount = 1;
-    desc.usage = MTLTextureUsageShaderRead;
-    desc.storageMode = MTLStorageModePrivate;
-    desc.allowGPUOptimizedContents = YES;
-    id<MTLTexture> tex = [device newTextureWithDescriptor:desc];
-    [desc release];
-    if (!tex)
+    // Reuse the 3D texture when only the slice contents changed (same dims
+    // and pixel format). 2D scrolling otherwise creates and destroys an AGX
+    // texture every displayed slice.
+    const bool reuseTexture = this->Internals->VolumeTexture != nil &&
+      this->Internals->VolumeTextureFormat == format &&
+      this->Internals->CachedDims[0] == dims[0] &&
+      this->Internals->CachedDims[1] == dims[1] &&
+      this->Internals->CachedDims[2] == dims[2];
+    id<MTLTexture> tex = nil;
+    bool ownsTexture = false;
+    if (reuseTexture)
     {
-      return false;
+      tex = this->Internals->VolumeTexture;
+    }
+    else
+    {
+      MTLTextureDescriptor* desc = [[MTLTextureDescriptor alloc] init];
+      desc.textureType = MTLTextureType3D;
+      desc.pixelFormat = format;
+      desc.width = static_cast<NSUInteger>(dims[0]);
+      desc.height = static_cast<NSUInteger>(dims[1]);
+      desc.depth = static_cast<NSUInteger>(dims[2]);
+      desc.mipmapLevelCount = 1;
+      desc.usage = MTLTextureUsageShaderRead;
+      desc.storageMode = MTLStorageModePrivate;
+      desc.allowGPUOptimizedContents = YES;
+      tex = [device newTextureWithDescriptor:desc];
+      [desc release];
+      if (!tex)
+      {
+        return false;
+      }
+      ownsTexture = true;
     }
     const NSUInteger rowBytes = static_cast<NSUInteger>(dims[0]) * bytesPerPixel;
     const NSUInteger imageBytes = rowBytes * static_cast<NSUInteger>(dims[1]);
     const NSUInteger totalBytes = imageBytes * static_cast<NSUInteger>(dims[2]);
-    id<MTLBuffer> staging =
-      [device newBufferWithBytes:uploadPtr length:totalBytes options:MTLResourceStorageModeShared];
-    if (!staging)
+    // 2D scrolling uploads one small slice per frame. Reuse a tri-buffered
+    // shared staging allocation instead of allocating an IOGPU buffer per
+    // slice; wait on the previous command buffer only if that slot is still
+    // in flight so we never overwrite bytes the GPU is reading.
+    const bool poolStaging =
+      dims[2] == 1 && totalBytes <= 4u * 1024u * 1024u;
+    int pooledSlotIndex = -1;
+    id<MTLBuffer> staging = nil;
+    if (poolStaging)
     {
-      [tex release];
-      return false;
+      const int slotIndex = this->Internals->NextStagingSlot;
+      this->Internals->NextStagingSlot = (slotIndex + 1) % 3;
+      auto& slot = this->Internals->StagingRing[slotIndex];
+      if (slot.Command)
+      {
+        [slot.Command waitUntilCompleted];
+        [slot.Command release];
+        slot.Command = nil;
+      }
+      if (slot.Buffer && slot.Capacity < totalBytes)
+      {
+        vtkMetalMRC::ReleaseAndNil(slot.Buffer);
+        slot.Capacity = 0;
+      }
+      if (!slot.Buffer)
+      {
+        slot.Buffer = [device newBufferWithLength:totalBytes
+                                         options:MTLResourceStorageModeShared];
+        if (!slot.Buffer)
+        {
+          if (ownsTexture) [tex release];
+          return false;
+        }
+        slot.Capacity = totalBytes;
+      }
+      if (uploadPtr)
+      {
+        std::memcpy([slot.Buffer contents], uploadPtr, totalBytes);
+      }
+      staging = slot.Buffer;
+      pooledSlotIndex = slotIndex;
+    }
+    else
+    {
+      staging =
+        [device newBufferWithBytes:uploadPtr length:totalBytes options:MTLResourceStorageModeShared];
+      if (!staging)
+      {
+        if (ownsTexture) [tex release];
+        return false;
+      }
     }
     id<MTLCommandBuffer> uploadCmd = [queue commandBuffer];
     if (!uploadCmd)
     {
-      [staging release];
-      [tex release];
+      if (pooledSlotIndex < 0) [staging release];
+      if (ownsTexture) [tex release];
       return false;
     }
     id<MTLBlitCommandEncoder> blit = [uploadCmd blitCommandEncoder];
     if (!blit)
     {
       [uploadCmd commit];
-      [staging release];
-      [tex release];
+      if (pooledSlotIndex < 0) [staging release];
+      if (ownsTexture) [tex release];
       return false;
     }
     [blit copyFromBuffer:staging
@@ -1634,9 +1727,20 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
       destinationOrigin:MTLOriginMake(0, 0, 0)];
     [blit endEncoding];
     [uploadCmd commit];
-    [staging release];
-    vtkMetalMRC::ReleaseAndNil(this->Internals->VolumeTexture);
-    this->Internals->VolumeTexture = tex;
+    if (pooledSlotIndex >= 0)
+    {
+      this->Internals->StagingRing[pooledSlotIndex].Command = [uploadCmd retain];
+    }
+    else
+    {
+      [staging release];
+    }
+    if (ownsTexture)
+    {
+      vtkMetalMRC::ReleaseAndNil(this->Internals->VolumeTexture);
+      this->Internals->VolumeTexture = tex;
+      this->Internals->VolumeTextureFormat = format;
+    }
     this->Internals->CachedScalarArray = scalars;
     this->Internals->CachedScalarMTime = scalarM;
     this->Internals->CachedDims[0] = dims[0];
