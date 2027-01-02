@@ -372,6 +372,8 @@ public:
   id<MTLSamplerState> NearestRepeatSampler = nil;
   id<MTLRenderPipelineState> Pipeline = nil;
   id<MTLRenderPipelineState> DepthOnlyPipeline = nil;
+  id<MTLRenderPipelineState> FastPipeline[4] = { nil, nil, nil, nil };
+  id<MTLRenderPipelineState> FastDepthOnlyPipeline[4] = { nil, nil, nil, nil };
   id<MTLRenderPipelineState> QuadPipeline = nil;
   id<MTLRenderPipelineState> QuadDepthOnlyPipeline = nil;
   id<MTLRenderPipelineState> ResamplePipeline = nil;
@@ -382,6 +384,8 @@ public:
   id<MTLBuffer> Pass2VertexBuffer = nil;
   int PipelineSampleCount = 0;
   int DepthOnlyPipelineSampleCount = 0;
+  int FastPipelineSampleCount[4] = { 0, 0, 0, 0 };
+  int FastDepthOnlyPipelineSampleCount[4] = { 0, 0, 0, 0 };
   int QuadPipelineSampleCount = 0;
   int QuadDepthOnlyPipelineSampleCount = 0;
   int ResampleTextureWidth = 0;
@@ -632,18 +636,50 @@ public:
     }
   }
 
-  bool EnsurePipeline(
-    id<MTLDevice> device, id<MTLLibrary> library, int sampleCount, bool writeColor)
+  bool EnsurePipeline(id<MTLDevice> device, id<MTLLibrary> library, int sampleCount,
+    bool writeColor, bool fast, int slabMode)
   {
-    id<MTLRenderPipelineState>& slot = writeColor ? this->Pipeline : this->DepthOnlyPipeline;
-    int& cachedSampleCount =
-      writeColor ? this->PipelineSampleCount : this->DepthOnlyPipelineSampleCount;
-    if (slot && cachedSampleCount == sampleCount)
+    id<MTLRenderPipelineState>* slot = nullptr;
+    int* cachedSampleCount = nullptr;
+    const int fastMode = std::clamp(slabMode, 0, 3);
+    if (fast)
+    {
+      slot = writeColor ? &this->FastPipeline[fastMode] : &this->FastDepthOnlyPipeline[fastMode];
+      cachedSampleCount = writeColor ? &this->FastPipelineSampleCount[fastMode]
+                                     : &this->FastDepthOnlyPipelineSampleCount[fastMode];
+    }
+    else
+    {
+      slot = writeColor ? &this->Pipeline : &this->DepthOnlyPipeline;
+      cachedSampleCount =
+        writeColor ? &this->PipelineSampleCount : &this->DepthOnlyPipelineSampleCount;
+    }
+    if (*slot && *cachedSampleCount == sampleCount)
     {
       return true;
     }
     id<MTLFunction> vfn = [library newFunctionWithName:@"vertex_mpr_reslice_main"];
-    id<MTLFunction> ffn = [library newFunctionWithName:@"fragment_mpr_reslice_main"];
+    id<MTLFunction> ffn = nullptr;
+    if (fast)
+    {
+      MTLFunctionConstantValues* consts = [[MTLFunctionConstantValues alloc] init];
+      int mode = std::clamp(slabMode, 0, 3);
+      [consts setConstantValue:&mode type:MTLDataTypeInt atIndex:52];
+      NSError* ferr = nil;
+      ffn = [library newFunctionWithName:@"fragment_mpr_reslice_fast_main"
+                          constantValues:consts
+                                   error:&ferr];
+      [consts release];
+      if (!ffn)
+      {
+        std::fprintf(stderr, "vtkMetalImageResliceMapper: fast fragment function: %s\n",
+          ferr ? [[ferr localizedDescription] UTF8String] : "unknown error");
+      }
+    }
+    else
+    {
+      ffn = [library newFunctionWithName:@"fragment_mpr_reslice_main"];
+    }
     if (!vfn || !ffn)
     {
       [vfn release];
@@ -677,9 +713,9 @@ public:
         [[err localizedDescription] UTF8String]);
       return false;
     }
-    vtkMetalMRC::ReleaseAndNil(slot);
-    slot = pipeline;
-    cachedSampleCount = sampleCount;
+    vtkMetalMRC::ReleaseAndNil(*slot);
+    *slot = pipeline;
+    *cachedSampleCount = sampleCount;
     return true;
   }
 
@@ -831,6 +867,11 @@ public:
     vtkMetalMRC::ReleaseAndNil(this->NearestRepeatSampler);
     vtkMetalMRC::ReleaseAndNil(this->Pipeline);
     vtkMetalMRC::ReleaseAndNil(this->DepthOnlyPipeline);
+    for (int i = 0; i < 4; ++i)
+    {
+      vtkMetalMRC::ReleaseAndNil(this->FastPipeline[i]);
+      vtkMetalMRC::ReleaseAndNil(this->FastDepthOnlyPipeline[i]);
+    }
     vtkMetalMRC::ReleaseAndNil(this->QuadPipeline);
     vtkMetalMRC::ReleaseAndNil(this->QuadDepthOnlyPipeline);
     vtkMetalMRC::ReleaseAndNil(this->ResamplePipeline);
@@ -1613,9 +1654,12 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
   int lutMode = 0;
   double lutRange[2] = { range[0], range[1] };
   double lutAlpha = std::clamp(lut->GetAlpha(), 0.0, 1.0);
+  const bool baseGrayMap = property->GetLookupTable() == nullptr &&
+    std::strcmp(lut->GetClassName(), "vtkScalarsToColors") == 0 && lut->GetAlpha() >= 1.0;
   const bool defaultGrayMap =
-    this->SeparateWindowLevelOperation && property->GetLookupTable() == nullptr;
-  if (defaultGrayMap)
+    (this->SeparateWindowLevelOperation && property->GetLookupTable() == nullptr) ||
+    baseGrayMap;
+  if (this->SeparateWindowLevelOperation && property->GetLookupTable() == nullptr)
   {
     const double colorWindow = property->GetColorWindow();
     const double colorLevel = property->GetColorLevel();
@@ -1933,9 +1977,30 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
   {
     return false;
   }
+  int borderMode = 0;
+  if (this->ImageReslice->GetMirror())
+  {
+    borderMode = 2;
+  }
+  else if (this->ImageReslice->GetWrap())
+  {
+    borderMode = 1;
+  }
+  const bool fastAffineSample = !warpEnabled && borderMode == 0 &&
+    indexMatrix->GetElement(3, 0) == 0.0 && indexMatrix->GetElement(3, 1) == 0.0 &&
+    indexMatrix->GetElement(3, 2) == 0.0 && indexMatrix->GetElement(3, 3) == 1.0;
+  bool hasClipPlanes = false;
+  if (vtkPlaneCollection* planes = this->GetClippingPlanes())
+  {
+    hasClipPlanes = planes->GetNumberOfItems() > 0;
+  }
+  const bool fastReslicePipeline =
+    fullscreenPath && fastAffineSample && components == 1 && !hasClipPlanes;
+  const int slabMode = this->ImageReslice->GetSlabMode();
   if (fullscreenPath)
   {
-    if (!this->Internals->EnsurePipeline(device, library, sampleCount, writeColor))
+    if (!this->Internals->EnsurePipeline(
+          device, library, sampleCount, writeColor, fastReslicePipeline, slabMode))
     {
       return false;
     }
@@ -2016,7 +2081,7 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
     slabCount = 1;
   }
   u.params = simd_make_float4(static_cast<float>(slabCount),
-    static_cast<float>(this->ImageReslice->GetSlabMode()),
+    static_cast<float>(slabMode),
     static_cast<float>(this->ImageReslice->GetSlabTrapezoidIntegration() ? 1 : 0),
     static_cast<float>(this->ImageReslice->GetScalarScale()));
   const bool useImageResliceBorder = fullscreenPath
@@ -2041,20 +2106,8 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
   u.lutAbove = aboveColor;
   u.viewportInfo = simd_make_float4(metalOriginX, metalOriginY,
     static_cast<float>(tileSize[0]), static_cast<float>(tileSize[1]));
-  int borderMode = 0;
-  if (this->ImageReslice->GetMirror())
-  {
-    borderMode = 2;
-  }
-  else if (this->ImageReslice->GetWrap())
-  {
-    borderMode = 1;
-  }
   u.outputInfo = simd_make_float4(static_cast<float>(outXSize), static_cast<float>(outYSize),
     1.0f, static_cast<float>(borderMode));
-  const bool fastAffineSample = !warpEnabled && borderMode == 0 &&
-    indexMatrix->GetElement(3, 0) == 0.0 && indexMatrix->GetElement(3, 1) == 0.0 &&
-    indexMatrix->GetElement(3, 2) == 0.0 && indexMatrix->GetElement(3, 3) == 1.0;
   u.quadInfo = simd_make_float4(0.0f, 0.0f, fastAffineSample ? 1.0f : 0.0f, 0.0f);
   u.textureInfo2 = simd_make_float4(static_cast<float>(inputExtent[0]),
     static_cast<float>(inputExtent[2]), static_cast<float>(inputExtent[4]),
@@ -2149,8 +2202,18 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
   if (fullscreenPath)
   {
     memcpy([this->Internals->UniformBuffer contents], &u, sizeof(u));
-    id<MTLRenderPipelineState> pipeline =
-      writeColor ? this->Internals->Pipeline : this->Internals->DepthOnlyPipeline;
+    id<MTLRenderPipelineState> pipeline = nullptr;
+    if (fastReslicePipeline)
+    {
+      const int fastMode = std::clamp(slabMode, 0, 3);
+      pipeline = writeColor ? this->Internals->FastPipeline[fastMode]
+                            : this->Internals->FastDepthOnlyPipeline[fastMode];
+    }
+    else
+    {
+      pipeline =
+        writeColor ? this->Internals->Pipeline : this->Internals->DepthOnlyPipeline;
+    }
     [encoder setRenderPipelineState:pipeline];
     if (writeDepth)
     {

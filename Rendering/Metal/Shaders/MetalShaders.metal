@@ -8730,6 +8730,7 @@ fragment float4 fragment_projected_tetrahedra_main(
 // Must stay layout-compatible with MPRResliceUniforms in
 // vtkMetalImageResliceMapper.mm.
 // ---------------------------------------------------------------------------
+constant int fc_reslice_slab_mode [[function_constant(52)]];
 struct MPRResliceUniforms {
   float4x4 outputToInput;
   float4x4 outputIndexToClip;
@@ -9038,29 +9039,63 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
   float innerSum = 0.0;
   float minVal = 1e30;
   float maxVal = -1e30;
+  float3 invDims = 1.0 / dims;
+  float3 tcOffset = (0.5 - extentMin) * invDims;
+  float scalarSampleScale = u.textureInfo.x * scalarScale;
+  float scalarSampleOffset = (u.sampling.z + u.textureInfo.y) * scalarScale;
   if (u.quadInfo.z > 0.5) {
     float3 basePos = base4.xyz / base4.w;
-    for (int k = 0; k < slabCount; ++k) {
-      float s = float(k) - mid;
-      float3 p = basePos + s * u.slabStep.xyz;
-      if (p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z) {
-        continue;
+    float3 slabStep = u.slabStep.xyz;
+    float3 pFirst = basePos - mid * slabStep;
+    float3 pLast = basePos + mid * slabStep;
+    bool allInside =
+      pFirst.x >= lo.x && pFirst.x <= hi.x && pFirst.y >= lo.y && pFirst.y <= hi.y &&
+      pFirst.z >= lo.z && pFirst.z <= hi.z && pLast.x >= lo.x && pLast.x <= hi.x &&
+      pLast.y >= lo.y && pLast.y <= hi.y && pLast.z >= lo.z && pLast.z <= hi.z;
+    if (allInside) {
+      float3 tc = pFirst * invDims + tcOffset;
+      float val = volumeTexture.sample(volumeSampler, tc).x * scalarSampleScale +
+        scalarSampleOffset;
+      firstVal = val;
+      lastVal = val;
+      minVal = val;
+      maxVal = val;
+      float valueSum = val;
+      for (int k = 1; k < slabCount; ++k) {
+        float s = float(k) - mid;
+        float3 p = basePos + s * slabStep;
+        tc = p * invDims + tcOffset;
+        val = volumeTexture.sample(volumeSampler, tc).x * scalarSampleScale + scalarSampleOffset;
+        valueSum += val;
+        minVal = min(minVal, val);
+        maxVal = max(maxVal, val);
+        lastVal = val;
       }
-      float3 tc = (p - extentMin + 0.5) / dims;
-      float raw = volumeTexture.sample(volumeSampler, tc).x;
-      float val = (raw * u.textureInfo.x + u.sampling.z + u.textureInfo.y) * scalarScale;
-      if (valid == 0) {
-        firstVal = val;
-        lastVal = val;
-      } else if (valid == 1) {
-        lastVal = val;
-      } else {
-        innerSum += lastVal;
-        lastVal = val;
+      innerSum = (slabCount > 1) ? (valueSum - firstVal - lastVal) : 0.0;
+      valid = slabCount;
+    } else {
+      for (int k = 0; k < slabCount; ++k) {
+        float s = float(k) - mid;
+        float3 p = basePos + s * slabStep;
+        if (p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z) {
+          continue;
+        }
+        float3 tc = p * invDims + tcOffset;
+        float raw = volumeTexture.sample(volumeSampler, tc).x;
+        float val = raw * scalarSampleScale + scalarSampleOffset;
+        if (valid == 0) {
+          firstVal = val;
+          lastVal = val;
+        } else if (valid == 1) {
+          lastVal = val;
+        } else {
+          innerSum += lastVal;
+          lastVal = val;
+        }
+        valid++;
+        minVal = min(minVal, val);
+        maxVal = max(maxVal, val);
       }
-      valid++;
-      minVal = min(minVal, val);
-      maxVal = max(maxVal, val);
     }
   } else {
     for (int k = 0; k < slabCount; ++k) {
@@ -9070,9 +9105,9 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
       if (!mprResliceSamplePosition(p, extentMin, dims, lo, hi, borderMode, samplePos)) {
         continue;
       }
-      float3 tc = (samplePos - extentMin + 0.5) / dims;
+      float3 tc = samplePos * invDims + tcOffset;
       float raw = volumeTexture.sample(volumeSampler, tc).x;
-      float val = (raw * u.textureInfo.x + u.sampling.z + u.textureInfo.y) * scalarScale;
+      float val = raw * scalarSampleScale + scalarSampleOffset;
       if (valid == 0) {
         firstVal = val;
         lastVal = val;
@@ -9111,6 +9146,185 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
     }
   }
 
+  out.color = mprResliceMapScalarValue(value, u, lutTexture, lutSampler);
+  return out;
+}
+
+fragment MPRResliceFragmentOut fragment_mpr_reslice_fast_main(
+    float4 inPosition [[position]],
+    constant MPRResliceUniforms& u [[buffer(0)]],
+    texture3d<float> volumeTexture [[texture(0)]],
+    texture2d<float> lutTexture [[texture(1)]],
+    sampler volumeSampler [[sampler(0)]],
+    sampler lutSampler [[sampler(1)]])
+{
+  MPRResliceFragmentOut out;
+  out.color = float4(0.0, 0.0, 0.0, 0.0);
+  float2 local = inPosition.xy - u.viewportInfo.xy;
+  float2 pixel = local - 0.5;
+  int outXSize = max(1, int(u.outputInfo.x + 0.5));
+  int outYSize = max(1, int(u.outputInfo.y + 0.5));
+  int ix = clamp(int(floor(pixel.x)), 0, outXSize - 1);
+  int iyTop = int(floor(pixel.y));
+  int iy = (u.outputInfo.z > 0.5) ? (outYSize - 1 - iyTop) : iyTop;
+  iy = clamp(iy, 0, outYSize - 1);
+  float2 outIdx = float2(float(ix), float(iy));
+
+  float4 clip = u.outputIndexToClip * float4(outIdx, 0.0, 1.0);
+  if (clip.w <= 0.0) {
+    discard_fragment();
+  }
+  float depth = clip.z / clip.w;
+  if (depth < 0.0 || depth > 1.0) {
+    discard_fragment();
+  }
+  out.depth = depth;
+
+  int slabCount = max(1, int(u.params.x + 0.5));
+  bool trap = (u.params.z > 0.5);
+  float scalarScale = u.params.w;
+  float borderTol = u.sampling.y;
+  float3 dims = u.volumeDims.xyz;
+  float3 extentMin = u.textureInfo2.xyz;
+  float3 lo = extentMin - borderTol;
+  float3 hi = extentMin + dims - 1.0 + borderTol;
+  if (dims.x <= 1.0) { lo.x = extentMin.x - max(borderTol, 0.5); hi.x = extentMin.x + max(borderTol, 0.5); }
+  if (dims.y <= 1.0) { lo.y = extentMin.y - max(borderTol, 0.5); hi.y = extentMin.y + max(borderTol, 0.5); }
+  if (dims.z <= 1.0) { lo.z = extentMin.z - max(borderTol, 0.5); hi.z = extentMin.z + max(borderTol, 0.5); }
+
+  float mid = 0.5 * float(slabCount - 1);
+  float3 basePos = (u.outputToInput * float4(outIdx, 0.0, 1.0)).xyz;
+  float3 slabStep = u.slabStep.xyz;
+  float3 invDims = 1.0 / dims;
+  float3 tcOffset = (0.5 - extentMin) * invDims;
+  float scalarSampleScale = u.textureInfo.x * scalarScale;
+  float scalarSampleOffset = (u.sampling.z + u.textureInfo.y) * scalarScale;
+  float3 pFirst = basePos - mid * slabStep;
+  float3 pLast = basePos + mid * slabStep;
+  float3 tcBase = pFirst * invDims + tcOffset;
+  float3 tcStep = slabStep * invDims;
+  bool allInside =
+    pFirst.x >= lo.x && pFirst.x <= hi.x && pFirst.y >= lo.y && pFirst.y <= hi.y &&
+    pFirst.z >= lo.z && pFirst.z <= hi.z && pLast.x >= lo.x && pLast.x <= hi.x &&
+    pLast.y >= lo.y && pLast.y <= hi.y && pLast.z >= lo.z && pLast.z <= hi.z;
+
+  float value = 0.0;
+  if (fc_reslice_slab_mode == 1) {
+    float maxVal = -1e30;
+    if (allInside) {
+      maxVal = volumeTexture.sample(volumeSampler, tcBase).x * scalarSampleScale +
+        scalarSampleOffset;
+      for (int k = 1; k < slabCount; ++k) {
+        float3 tc = tcBase + float(k) * tcStep;
+        float val = volumeTexture.sample(volumeSampler, tc).x * scalarSampleScale +
+          scalarSampleOffset;
+        maxVal = max(maxVal, val);
+      }
+    } else {
+      int valid = 0;
+      for (int k = 0; k < slabCount; ++k) {
+        float s = float(k) - mid;
+        float3 p = basePos + s * slabStep;
+        if (p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z) {
+          continue;
+        }
+        float3 tc = p * invDims + tcOffset;
+        float val =
+          volumeTexture.sample(volumeSampler, tc).x * scalarSampleScale + scalarSampleOffset;
+        maxVal = (valid == 0) ? val : max(maxVal, val);
+        valid++;
+      }
+      if (valid == 0) {
+        return out;
+      }
+    }
+    value = maxVal;
+  } else if (fc_reslice_slab_mode == 0) {
+    float minVal = 1e30;
+    if (allInside) {
+      minVal = volumeTexture.sample(volumeSampler, tcBase).x * scalarSampleScale +
+        scalarSampleOffset;
+      for (int k = 1; k < slabCount; ++k) {
+        float3 tc = tcBase + float(k) * tcStep;
+        float val = volumeTexture.sample(volumeSampler, tc).x * scalarSampleScale +
+          scalarSampleOffset;
+        minVal = min(minVal, val);
+      }
+    } else {
+      int valid = 0;
+      for (int k = 0; k < slabCount; ++k) {
+        float s = float(k) - mid;
+        float3 p = basePos + s * slabStep;
+        if (p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z) {
+          continue;
+        }
+        float3 tc = p * invDims + tcOffset;
+        float val =
+          volumeTexture.sample(volumeSampler, tc).x * scalarSampleScale + scalarSampleOffset;
+        minVal = (valid == 0) ? val : min(minVal, val);
+        valid++;
+      }
+      if (valid == 0) {
+        return out;
+      }
+    }
+    value = minVal;
+  } else {
+    int valid = 0;
+    float firstVal = 0.0;
+    float lastVal = 0.0;
+    float innerSum = 0.0;
+    if (allInside) {
+      float val = volumeTexture.sample(volumeSampler, tcBase).x * scalarSampleScale +
+        scalarSampleOffset;
+      firstVal = val;
+      lastVal = val;
+      float valueSum = val;
+      for (int k = 1; k < slabCount; ++k) {
+        float3 tc = tcBase + float(k) * tcStep;
+        val = volumeTexture.sample(volumeSampler, tc).x * scalarSampleScale + scalarSampleOffset;
+        valueSum += val;
+        lastVal = val;
+      }
+      innerSum = (slabCount > 1) ? (valueSum - firstVal - lastVal) : 0.0;
+      valid = slabCount;
+    } else {
+      for (int k = 0; k < slabCount; ++k) {
+        float s = float(k) - mid;
+        float3 p = basePos + s * slabStep;
+        if (p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z) {
+          continue;
+        }
+        float3 tc = p * invDims + tcOffset;
+        float val =
+          volumeTexture.sample(volumeSampler, tc).x * scalarSampleScale + scalarSampleOffset;
+        if (valid == 0) {
+          firstVal = val;
+          lastVal = val;
+        } else if (valid == 1) {
+          lastVal = val;
+        } else {
+          innerSum += lastVal;
+          lastVal = val;
+        }
+        valid++;
+      }
+    }
+    if (valid == 0) {
+      return out;
+    }
+    if (valid == 1) {
+      value = firstVal;
+    } else {
+      float sum = trap ? (0.5 * firstVal + innerSum + 0.5 * lastVal)
+                       : (firstVal + innerSum + lastVal);
+      if (fc_reslice_slab_mode == 2) {
+        value = sum / (trap ? float(valid - 1) : float(valid));
+      } else {
+        value = sum;
+      }
+    }
+  }
   out.color = mprResliceMapScalarValue(value, u, lutTexture, lutSampler);
   return out;
 }
