@@ -22,6 +22,7 @@ set(classes
   vtkMetalTextMapper
   vtkMetalBillboardTextActor3D
   vtkMetalImageSliceMapper
+  vtkMetalImageResliceMapper
   vtkMetalLabeledContourMapper
   vtkMetalShaderProperty
   vtkMetalRayCastImageDisplayHelper)
@@ -123,6 +124,9 @@ vtk_object_factory_declare(
 vtk_object_factory_declare(
   BASE vtkImageSliceMapper
   OVERRIDE vtkMetalImageSliceMapper)
+vtk_object_factory_declare(
+  BASE vtkImageResliceMapper
+  OVERRIDE vtkMetalImageResliceMapper)
 vtk_object_factory_declare(
   BASE vtkLabeledContourMapper
   OVERRIDE vtkMetalLabeledContourMapper)

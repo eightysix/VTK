@@ -16,8 +16,10 @@ DEPENDS
   VTK::RenderingCore
   VTK::RenderingUI
   VTK::RenderingVolume
+  VTK::RenderingImage
 PRIVATE_DEPENDS
   VTK::CommonDataModel
+  VTK::ImagingCore
   VTK::CommonMath
   VTK::CommonSystem
   VTK::FiltersGeneral

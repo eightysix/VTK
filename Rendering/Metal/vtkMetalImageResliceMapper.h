@@ -1,0 +1,69 @@
+// SPDX-FileCopyrightText: Copyright (c) Ken Martin, Will Schroeder, Bill Lorensen
+// SPDX-License-Identifier: BSD-3-Clause
+/**
+ * @class   vtkMetalImageResliceMapper
+ * @brief   vtkImageResliceMapper override for the Metal rendering backend.
+ *
+ * GPU reslice path for MPR: samples the 3D volume texture directly on the GPU
+ * using the CPU mapper's reslice index matrix and slab sampling geometry, then
+ * applies the same lookup table / window-level mapping as
+ * vtkImageResliceToColors. Supports scalar and 2-4 component data, common scalar
+ * types, slab modes, clipping planes, nonzero extents, separate window/level,
+ * and linear/log/indexed lookup tables. Unsupported features fall back to the
+ * CPU vtkImageResliceMapper implementation.
+ */
+
+#ifndef vtkMetalImageResliceMapper_h
+#define vtkMetalImageResliceMapper_h
+
+#include "vtkImageResliceMapper.h"
+#include "vtkRenderingMetalModule.h" // for export macro
+
+VTK_ABI_NAMESPACE_BEGIN
+
+class vtkImageProperty;
+class vtkImageSlice;
+class vtkOverrideAttribute;
+class vtkRenderer;
+
+class VTKRENDERINGMETAL_EXPORT vtkMetalImageResliceMapper : public vtkImageResliceMapper
+{
+public:
+  static vtkMetalImageResliceMapper* New();
+  VTK_NEWINSTANCE
+  static vtkOverrideAttribute* CreateOverrideAttributes();
+  vtkTypeMacro(vtkMetalImageResliceMapper, vtkImageResliceMapper);
+  void PrintSelf(ostream& os, vtkIndent indent) override;
+
+  void Render(vtkRenderer* ren, vtkImageSlice* prop) override;
+  void ReleaseGraphicsResources(vtkWindow*) override;
+
+  ///@{
+  /**
+   * Diagnostic: whether the most recent Render call used the GPU path.
+   */
+  bool GetGPUUsedLastRender() const { return this->GPUUsedLastRender; }
+  bool IsGPUCompatible(vtkRenderer* ren, vtkImageSlice* prop);
+  ///@}
+
+protected:
+  vtkMetalImageResliceMapper();
+  ~vtkMetalImageResliceMapper() override;
+
+  bool RenderGPU(vtkRenderer* ren, vtkImageSlice* prop);
+  bool Update(int port) override;
+
+private:
+  bool GPUUsedLastRender = false;
+  vtkMetalImageResliceMapper(const vtkMetalImageResliceMapper&) = delete;
+  void operator=(const vtkMetalImageResliceMapper&) = delete;
+
+  class vtkInternals;
+  vtkInternals* Internals;
+};
+
+#define vtkMetalImageResliceMapper_OVERRIDE_ATTRIBUTES                                          \
+  vtkMetalImageResliceMapper::CreateOverrideAttributes()
+
+VTK_ABI_NAMESPACE_END
+#endif // vtkMetalImageResliceMapper_h

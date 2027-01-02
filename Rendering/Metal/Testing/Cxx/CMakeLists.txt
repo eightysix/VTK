@@ -32,6 +32,15 @@ target_link_libraries(vtkMetalGLVisualComparison
     vtkImagingCore
     vtkIOImage)
 
+vtk_module_test_executable(vtkMetalImageReslice TestMetalImageReslice.cxx)
+
+add_test(
+  NAME VTK::RenderingMetalCxx-TestMetalImageReslice
+  COMMAND "$<TARGET_FILE:vtkMetalImageReslice>")
+set_tests_properties(VTK::RenderingMetalCxx-TestMetalImageReslice
+  PROPERTIES
+    LABELS "${_vtk_build_test_labels}")
+
 add_test(
   NAME VTK::RenderingMetalCxx-TestMetalGLVisualComparison
   COMMAND "$<TARGET_FILE:vtkMetalGLVisualComparison>"

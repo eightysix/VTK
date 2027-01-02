@@ -8725,3 +8725,293 @@ fragment float4 fragment_projected_tetrahedra_main(
   }
   return float4(in.fcolor, a);
 }
+// ---------------------------------------------------------------------------
+// GPU MPR reslice prototype (scalar volume + slab + LUT).
+// Must stay layout-compatible with MPRResliceUniforms in
+// vtkMetalImageResliceMapper.mm.
+// ---------------------------------------------------------------------------
+struct MPRResliceUniforms {
+  float4x4 outputToInput;
+  float4x4 inputIndexToClip;
+  float4 slabStep;
+  float4 volumeDims;
+  float4 params;        // x slabCount, y slabMode, z trapezoid, w scalarScale
+  float4 sampling;      // x nearest, y borderTol, z scalarBias, w opacity
+  float4 textureInfo;   // x texture-to-scalar scale
+  float4 lutInfo;       // x mode, y rangeMin, z rangeMax, w lutAlpha
+  float4 lutInfo2;      // x numColors, y useBelow, z logScale, w useAbove
+  float4 lutBelow;
+  float4 lutAbove;
+  float4 viewportInfo;  // x,y origin in drawable px; z,w size
+  float4 outputInfo;    // x outXSize, y outYSize, z flipY
+  float4 textureInfo2;  // xyz extentMin, w components
+  float4 lutInfo3;      // x indexed lookup minimum annotation value
+  ClipPlaneUniforms clipPlanes;
+};
+
+inline void mprLogRange(float rmin, float rmax, thread float2& logRange) {
+  if ((rmin <= 0.0 && rmax >= 0.0) || (rmin >= 0.0 && rmax <= 0.0)) {
+    if (fabs(rmax) >= fabs(rmin)) {
+      rmin = rmax * 1e-6;
+    } else {
+      rmax = rmin * 1e-6;
+    }
+    if (rmax == 0.0) {
+      rmax = (rmin < 0.0) ? -3.402823466e+38F : 3.402823466e+38F;
+    }
+    if (rmin == 0.0) {
+      rmin = (rmax < 0.0) ? -3.402823466e+38F : 3.402823466e+38F;
+    }
+  }
+  if (rmax < 0.0) {
+    logRange.x = -log10(-rmin);
+    logRange.y = -log10(-rmax);
+  } else {
+    logRange.x = log10(rmin);
+    logRange.y = log10(rmax);
+  }
+}
+
+inline float mprApplyLog(float v, float rmin, float rmax, float2 logRange) {
+  if (rmin < 0.0) {
+    if (v < 0.0) {
+      return -log10(-v);
+    } else if (rmin > rmax) {
+      return logRange.x;
+    }
+    return logRange.y;
+  }
+  if (v > 0.0) {
+    return log10(v);
+  } else if (rmin <= rmax) {
+    return logRange.x;
+  }
+  return logRange.y;
+}
+
+struct MPRResliceFragmentOut {
+  float4 color [[color(0)]];
+  float depth [[depth(any)]];
+};
+
+vertex float4 vertex_mpr_reslice_main(uint vertex_id [[vertex_id]]) {
+  float2 pos = float2((vertex_id << 1) & 2, vertex_id & 2);
+  return float4(pos * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
+    float4 inPosition [[position]],
+    constant MPRResliceUniforms& u [[buffer(0)]],
+    texture3d<float> volumeTexture [[texture(0)]],
+    texture2d<float> lutTexture [[texture(1)]],
+    sampler volumeSampler [[sampler(0)]],
+    sampler lutSampler [[sampler(1)]])
+{
+  MPRResliceFragmentOut out;
+  float2 local = inPosition.xy - u.viewportInfo.xy;
+  float2 pixel = local - 0.5;
+  int outXSize = max(1, int(u.outputInfo.x + 0.5));
+  int outYSize = max(1, int(u.outputInfo.y + 0.5));
+  int ix = clamp(int(floor(pixel.x)), 0, outXSize - 1);
+  int iyTop = int(floor(pixel.y));
+  int iy = (u.outputInfo.z > 0.5) ? (outYSize - 1 - iyTop) : iyTop;
+  iy = clamp(iy, 0, outYSize - 1);
+  float2 outIdx = float2(float(ix), float(iy));
+
+  float4 base4 = u.outputToInput * float4(outIdx, 0.0, 1.0);
+  float3 basePos = base4.xyz / base4.w;
+
+  float4 clip = u.inputIndexToClip * float4(basePos, 1.0);
+  float depth = clip.z / clip.w;
+  out.depth = clamp(depth, 0.0, 1.0);
+
+  if (isClipped(basePos, u.clipPlanes)) {
+    discard_fragment();
+  }
+
+  int slabCount = max(1, int(u.params.x + 0.5));
+  float slabMode = u.params.y;
+  bool trap = (u.params.z > 0.5);
+  float scalarScale = u.params.w;
+  float borderTol = u.sampling.y;
+  float3 dims = u.volumeDims.xyz;
+  float3 extentMin = u.textureInfo2.xyz;
+  int components = max(1, int(u.textureInfo2.w + 0.5));
+  float3 lo = extentMin - borderTol;
+  float3 hi = extentMin + dims - 1.0 + borderTol;
+  if (dims.x <= 1.0) { lo.x = extentMin.x - max(borderTol, 0.5); hi.x = extentMin.x + max(borderTol, 0.5); }
+  if (dims.y <= 1.0) { lo.y = extentMin.y - max(borderTol, 0.5); hi.y = extentMin.y + max(borderTol, 0.5); }
+  if (dims.z <= 1.0) { lo.z = extentMin.z - max(borderTol, 0.5); hi.z = extentMin.z + max(borderTol, 0.5); }
+
+  float mid = 0.5 * float(slabCount - 1);
+  out.color = float4(0.0, 0.0, 0.0, 0.0);
+
+  if (components > 1) {
+    int valid = 0;
+    float4 firstVal = float4(0.0, 0.0, 0.0, 0.0);
+    float4 lastVal = float4(0.0, 0.0, 0.0, 0.0);
+    float4 innerSum = float4(0.0, 0.0, 0.0, 0.0);
+    float4 minVal = float4(1e30, 1e30, 1e30, 1e30);
+    float4 maxVal = float4(-1e30, -1e30, -1e30, -1e30);
+    for (int k = 0; k < slabCount; ++k) {
+      float s = float(k) - mid;
+      float3 p = basePos + s * u.slabStep.xyz;
+      if (p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z) {
+        continue;
+      }
+      float3 tc = (p - extentMin + 0.5) / dims;
+      float4 val = volumeTexture.sample(volumeSampler, tc) * u.textureInfo.x;
+      if (valid == 0) {
+        firstVal = val;
+        lastVal = val;
+      } else if (valid == 1) {
+        lastVal = val;
+      } else {
+        innerSum += lastVal;
+        lastVal = val;
+      }
+      valid++;
+      minVal = min(minVal, val);
+      maxVal = max(maxVal, val);
+    }
+    if (valid == 0) {
+      return out;
+    }
+    float4 value;
+    int mode = int(slabMode + 0.5);
+    if (valid == 1) {
+      value = firstVal;
+      if (mode == 3) { value *= scalarScale; }
+    } else {
+      float4 sum = trap ? (0.5 * firstVal + innerSum + 0.5 * lastVal)
+                        : (firstVal + innerSum + lastVal);
+      if (mode == 0) { value = minVal; }
+      else if (mode == 1) { value = maxVal; }
+      else if (mode == 2) {
+        value = sum / (trap ? float(valid - 1) : float(valid));
+      } else {
+        value = sum * scalarScale;
+      }
+    }
+    float r0 = u.lutInfo.y;
+    float r1 = u.lutInfo.z;
+    float4 mapped = clamp((value - r0) / max(r1 - r0, 1e-20), 0.0, 1.0);
+    float4 rgba;
+    if (components == 2) {
+      float l = mapped.x;
+      float a = mapped.y * u.lutInfo.w;
+      rgba = float4(l, l, l, a);
+    } else if (components == 3) {
+      rgba = float4(mapped.x, mapped.y, mapped.z, u.lutInfo.w);
+    } else {
+      rgba = float4(mapped.x, mapped.y, mapped.z, mapped.w * u.lutInfo.w);
+    }
+    rgba.a *= u.sampling.w;
+    out.color = rgba;
+    return out;
+  }
+
+  int valid = 0;
+  float firstVal = 0.0;
+  float lastVal = 0.0;
+  float innerSum = 0.0;
+  float minVal = 1e30;
+  float maxVal = -1e30;
+  for (int k = 0; k < slabCount; ++k) {
+    float s = float(k) - mid;
+    float3 p = basePos + s * u.slabStep.xyz;
+    if (p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z) {
+      continue;
+    }
+    float3 tc = (p - extentMin + 0.5) / dims;
+    float raw = volumeTexture.sample(volumeSampler, tc).x;
+    float val = raw * u.textureInfo.x + u.sampling.z;
+    if (valid == 0) {
+      firstVal = val;
+      lastVal = val;
+    } else if (valid == 1) {
+      lastVal = val;
+    } else {
+      innerSum += lastVal;
+      lastVal = val;
+    }
+    valid++;
+    minVal = min(minVal, val);
+    maxVal = max(maxVal, val);
+  }
+
+  if (valid == 0) {
+    return out;
+  }
+
+  float value = 0.0;
+  int mode = int(slabMode + 0.5);
+  if (valid == 1) {
+    value = firstVal;
+    if (mode == 3) { value = firstVal * scalarScale; }
+  } else {
+    float sum = trap ? (0.5 * firstVal + innerSum + 0.5 * lastVal)
+                     : (firstVal + innerSum + lastVal);
+    if (mode == 0) { value = minVal; }
+    else if (mode == 1) { value = maxVal; }
+    else if (mode == 2) {
+      value = sum / (trap ? float(valid - 1) : float(valid));
+    } else {
+      value = sum * scalarScale;
+    }
+  }
+
+  float4 rgba;
+  if (u.lutInfo.x < 0.5) {
+    float t = clamp((value - u.lutInfo.y) / max(u.lutInfo.z - u.lutInfo.y, 1e-20), 0.0, 1.0);
+    float l = floor(t * 255.0 + 0.5) / 255.0;
+    rgba = float4(l, l, l, 1.0);
+  } else if (u.lutInfo.x < 1.5) {
+    float r0 = u.lutInfo.y;
+    float r1 = u.lutInfo.z;
+    float mappedValue = value;
+    float mapR0 = r0;
+    float mapR1 = r1;
+    if (u.lutInfo2.z > 0.5) {
+      float2 logRange;
+      mprLogRange(r0, r1, logRange);
+      mappedValue = mprApplyLog(value, r0, r1, logRange);
+      mapR0 = logRange.x;
+      mapR1 = logRange.y;
+    }
+    int n = max(1, int(u.lutInfo2.x + 0.5));
+    int idx;
+    if (mappedValue < mapR0) {
+      idx = 0;
+    } else if (mappedValue > mapR1) {
+      idx = n + 1;
+    } else {
+      float dIndex = (mappedValue - mapR0) * float(n) / max(mapR1 - mapR0, 1e-20);
+      idx = 1 + int(floor(dIndex));
+      idx = clamp(idx, 1, n);
+    }
+    float lu = (float(idx) + 0.5) / float(n + 2);
+    rgba = lutTexture.sample(lutSampler, float2(lu, 0.5));
+    if (u.lutInfo.w < 1.0) {
+      rgba.a = floor(rgba.a * u.lutInfo.w * 255.0 + 0.5) / 255.0;
+    }
+  } else {
+    int width = max(1, int(u.lutInfo2.x + 0.5));
+    int idx = width;
+    float rounded = round(value);
+    if (fabs(value - rounded) <= 1e-3) {
+      int rel = int(rounded - u.lutInfo3.x);
+      if (rel >= 0 && rel < width) {
+        idx = rel;
+      }
+    }
+    float lu = (float(idx) + 0.5) / float(width + 1);
+    rgba = lutTexture.sample(lutSampler, float2(lu, 0.5));
+    if (u.lutInfo.w < 1.0) {
+      rgba.a = floor(rgba.a * u.lutInfo.w * 255.0 + 0.5) / 255.0;
+    }
+  }
+  rgba.a *= u.sampling.w;
+  out.color = rgba;
+  return out;
+}

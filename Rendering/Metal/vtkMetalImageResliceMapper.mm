@@ -1,0 +1,1340 @@
+// SPDX-FileCopyrightText: Copyright (c) Ken Martin, Will Schroeder, Bill Lorensen
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "vtkMetalImageResliceMapper.h"
+
+#include "vtkMetalCamera.h"
+#include "vtkMetalMRC.h"
+#include "vtkMetalRenderWindow.h"
+
+#include "vtkAlgorithm.h"
+#include "vtkAlgorithmOutput.h"
+#include "vtkCamera.h"
+#include "vtkDataArray.h"
+#include "vtkImageData.h"
+#include "vtkImageProperty.h"
+#include "vtkImageResliceToColors.h"
+#include "vtkImageSlice.h"
+#include "vtkNew.h"
+#include "vtkMatrix3x3.h"
+#include "vtkMatrix4x4.h"
+#include "vtkObjectFactory.h"
+#include "vtkOverrideAttribute.h"
+#include "vtkPlane.h"
+#include "vtkPlaneCollection.h"
+#include "vtkPointData.h"
+#include "vtkRenderWindow.h"
+#include "vtkRenderer.h"
+#include "vtkScalarsToColors.h"
+#include "vtkLookupTable.h"
+#include "vtkVariant.h"
+
+#import <Metal/Metal.h>
+#include <simd/simd.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+VTK_ABI_NAMESPACE_BEGIN
+
+namespace
+{
+// Must match MPRResliceUniforms in MetalShaders.metal.
+struct MPRResliceClipPlanes
+{
+  simd_float4 planes[6];
+  int32_t numClipPlanes;
+  int32_t pad[3];
+};
+
+struct MPRResliceUniforms
+{
+  simd_float4x4 outputToInput;
+  simd_float4x4 inputIndexToClip;
+  simd_float4 slabStep;    // xyz: input-index z-axis (includes output spacing[2]); w unused
+  simd_float4 volumeDims;  // xyz: dims, w unused
+  simd_float4 params;      // x: slabCount, y: slabMode (0 min,1 max,2 mean,3 sum), z: trapezoid, w: scalarScale
+  simd_float4 sampling;    // x: nearest (0 linear,1 nearest), y: border tolerance, z: scalarBias, w: opacity
+  simd_float4 textureInfo; // x: texture-to-scalar scale; yzw unused
+  simd_float4 lutInfo;     // x: mode (0 default gray,1 vtkLookupTable), y: rangeMin, z: rangeMax, w: lutAlpha
+  simd_float4 lutInfo2;    // x: numColors, y: useBelow, z: logScale, w: unused
+  simd_float4 lutBelow;    // rgba 0..1
+  simd_float4 lutAbove;    // rgba 0..1
+  simd_float4 viewportInfo; // x,y: renderer viewport origin in drawable px; z,w: viewport size
+  simd_float4 outputInfo;   // x: outXSize, y: outYSize, z: flipY, w: unused
+  simd_float4 textureInfo2; // xyz: input extent minimum, w: number of scalar components
+  simd_float4 lutInfo3;     // x: indexed lookup minimum annotation value
+  MPRResliceClipPlanes clipPlanes;
+};
+
+static_assert(sizeof(MPRResliceClipPlanes) == 112, "MPRResliceClipPlanes layout mismatch");
+static_assert(sizeof(MPRResliceUniforms) % 16 == 0, "MPRResliceUniforms must be 16-byte aligned");
+
+bool IsSupportedScalarType(int scalarType)
+{
+  switch (scalarType)
+  {
+    case VTK_UNSIGNED_CHAR:
+    case VTK_CHAR:
+    case VTK_SIGNED_CHAR:
+    case VTK_UNSIGNED_SHORT:
+    case VTK_SHORT:
+    case VTK_UNSIGNED_INT:
+    case VTK_INT:
+    case VTK_FLOAT:
+    case VTK_DOUBLE:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool IsMultiComponentVectorMode(vtkScalarsToColors* lut, int components)
+{
+  if (!lut)
+  {
+    return false;
+  }
+  if (lut->GetVectorMode() != vtkScalarsToColors::RGBCOLORS ||
+    lut->GetVectorComponent() != 0)
+  {
+    return false;
+  }
+  const int vectorSize = lut->GetVectorSize();
+  return (vectorSize <= 0 || vectorSize >= components);
+}
+
+bool ValidateIndexedLookupTable(vtkLookupTable* table, int& minValue, int& denseWidth)
+{
+  if (!table || !table->GetIndexedLookup() || table->GetNumberOfColors() <= 0)
+  {
+    return false;
+  }
+  const vtkIdType count = table->GetNumberOfAnnotatedValues();
+  if (count <= 0 || count > 4096)
+  {
+    return false;
+  }
+  int lo = 0, hi = 0;
+  bool first = true;
+  for (vtkIdType i = 0; i < count; ++i)
+  {
+    vtkVariant value = table->GetAnnotatedValue(i);
+    if (!value.IsNumeric())
+    {
+      return false;
+    }
+    bool valid = false;
+    const double d = value.ToDouble(&valid);
+    if (!valid || !std::isfinite(d))
+    {
+      return false;
+    }
+    const double rounded = std::round(d);
+    if (std::abs(d - rounded) > 1e-9)
+    {
+      return false;
+    }
+    if (rounded < -1048576.0 || rounded > 1048576.0)
+    {
+      return false;
+    }
+    const int iv = static_cast<int>(rounded);
+    if (first)
+    {
+      lo = hi = iv;
+      first = false;
+    }
+    else
+    {
+      lo = std::min(lo, iv);
+      hi = std::max(hi, iv);
+    }
+  }
+  if (first || (hi - lo + 1) > 4096)
+  {
+    return false;
+  }
+  minValue = lo;
+  denseWidth = hi - lo + 1;
+  return true;
+}
+
+float Clamp01(double v)
+{
+  return static_cast<float>(v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v));
+}
+
+void CopyVTKToSimdColumnMajor(vtkMatrix4x4* m, simd_float4x4& out)
+{
+  for (int c = 0; c < 4; ++c)
+  {
+    for (int r = 0; r < 4; ++r)
+    {
+      out.columns[c][r] = static_cast<float>(m->GetElement(r, c));
+    }
+  }
+}
+
+simd_float4x4 MultiplySimd(const simd_float4x4& a, const simd_float4x4& b)
+{
+  return simd_mul(a, b);
+}
+
+// Composite vtk transforms: result = A * B in column-vector convention.
+void MultiplyVTK(const vtkMatrix4x4* a, const vtkMatrix4x4* b, vtkMatrix4x4* out)
+{
+  double tmp[4][4];
+  for (int i = 0; i < 4; ++i)
+  {
+    for (int j = 0; j < 4; ++j)
+    {
+      double sum = 0.0;
+      for (int k = 0; k < 4; ++k)
+      {
+        sum += a->GetElement(i, k) * b->GetElement(k, j);
+      }
+      tmp[i][j] = sum;
+    }
+  }
+  for (int i = 0; i < 4; ++i)
+  {
+    for (int j = 0; j < 4; ++j)
+    {
+      out->SetElement(i, j, tmp[i][j]);
+    }
+  }
+}
+
+bool IsIdentity3x3(const double d[9])
+{
+  const double id[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+  for (int i = 0; i < 9; ++i)
+  {
+    if (std::abs(d[i] - id[i]) > 1e-12)
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ReadLUTColor(const double rgba[4], simd_float4& out)
+{
+  out = simd_make_float4(
+    Clamp01(rgba[0]), Clamp01(rgba[1]), Clamp01(rgba[2]), Clamp01(rgba[3]));
+  return true;
+}
+
+template <typename T>
+void ExpandToRGBA8(
+  const T* src, unsigned char* dst, size_t voxels, int components, unsigned char fillAlpha)
+{
+  for (size_t i = 0; i < voxels; ++i)
+  {
+    const T* s = src + i * static_cast<size_t>(components);
+    unsigned char* d = dst + i * 4;
+    d[0] = static_cast<unsigned char>(s[0]);
+    d[1] = components > 1 ? static_cast<unsigned char>(s[1]) : 0;
+    d[2] = components > 2 ? static_cast<unsigned char>(s[2]) : 0;
+    d[3] = components > 3 ? static_cast<unsigned char>(s[3]) : fillAlpha;
+  }
+}
+
+template <typename T>
+void ExpandToRGBA16(
+  const T* src, unsigned short* dst, size_t voxels, int components, unsigned short fillAlpha)
+{
+  for (size_t i = 0; i < voxels; ++i)
+  {
+    const T* s = src + i * static_cast<size_t>(components);
+    unsigned short* d = dst + i * 4;
+    d[0] = static_cast<unsigned short>(s[0]);
+    d[1] = components > 1 ? static_cast<unsigned short>(s[1]) : 0;
+    d[2] = components > 2 ? static_cast<unsigned short>(s[2]) : 0;
+    d[3] = components > 3 ? static_cast<unsigned short>(s[3]) : fillAlpha;
+  }
+}
+
+template <typename T>
+void ExpandToRGBAFloat(
+  const T* src, float* dst, size_t voxels, int components)
+{
+  for (size_t i = 0; i < voxels; ++i)
+  {
+    const T* s = src + i * static_cast<size_t>(components);
+    float* d = dst + i * 4;
+    d[0] = static_cast<float>(s[0]);
+    d[1] = components > 1 ? static_cast<float>(s[1]) : 0.0f;
+    d[2] = components > 2 ? static_cast<float>(s[2]) : 0.0f;
+    d[3] = components > 3 ? static_cast<float>(s[3]) : 1.0f;
+  }
+}
+} // namespace
+
+//------------------------------------------------------------------------------
+class vtkMetalImageResliceMapper::vtkInternals
+{
+public:
+  id<MTLTexture> VolumeTexture = nil;
+  id<MTLTexture> LutTexture = nil;
+  id<MTLSamplerState> LinearSampler = nil;
+  id<MTLSamplerState> NearestSampler = nil;
+  id<MTLRenderPipelineState> Pipeline = nil;
+  id<MTLBuffer> UniformBuffer = nil;
+  int PipelineSampleCount = 0;
+
+  vtkDataArray* CachedScalarArray = nullptr;
+  vtkMTimeType CachedScalarMTime = 0;
+  int CachedDims[3] = { 0, 0, 0 };
+  int CachedScalarType = -1;
+  int CachedScalarComponents = 0;
+  void* CachedScalarPointer = nullptr;
+  float ScalarBias = 0.0f;
+  float ScalarScale = 1.0f;
+
+  vtkScalarsToColors* CachedLut = nullptr;
+  vtkMTimeType CachedLutMTime = 0;
+  int CachedLutColors = 0;
+  int CachedLutMode = 0;
+  int CachedLutDenseWidth = 0;
+  int CachedLutIndexedMin = 0;
+
+  void Release()
+  {
+    vtkMetalMRC::ReleaseAndNil(this->VolumeTexture);
+    vtkMetalMRC::ReleaseAndNil(this->LutTexture);
+    vtkMetalMRC::ReleaseAndNil(this->LinearSampler);
+    vtkMetalMRC::ReleaseAndNil(this->NearestSampler);
+    vtkMetalMRC::ReleaseAndNil(this->Pipeline);
+    vtkMetalMRC::ReleaseAndNil(this->UniformBuffer);
+    this->PipelineSampleCount = 0;
+    this->CachedScalarArray = nullptr;
+    this->CachedScalarMTime = 0;
+    this->CachedDims[0] = this->CachedDims[1] = this->CachedDims[2] = 0;
+    this->CachedScalarType = -1;
+    this->CachedScalarComponents = 0;
+    this->CachedScalarPointer = nullptr;
+    this->CachedLut = nullptr;
+    this->CachedLutMTime = 0;
+    this->CachedLutColors = 0;
+    this->CachedLutMode = 0;
+    this->CachedLutDenseWidth = 0;
+    this->CachedLutIndexedMin = 0;
+  }
+};
+
+//------------------------------------------------------------------------------
+vtkStandardNewMacro(vtkMetalImageResliceMapper);
+
+//------------------------------------------------------------------------------
+vtkMetalImageResliceMapper::vtkMetalImageResliceMapper()
+  : Internals(new vtkMetalImageResliceMapper::vtkInternals())
+{
+}
+
+//------------------------------------------------------------------------------
+vtkMetalImageResliceMapper::~vtkMetalImageResliceMapper()
+{
+  this->Internals->Release();
+  delete this->Internals;
+  this->Internals = nullptr;
+}
+
+//------------------------------------------------------------------------------
+vtkOverrideAttribute* vtkMetalImageResliceMapper::CreateOverrideAttributes()
+{
+  return vtkOverrideAttribute::CreateAttributeChain("RenderingBackend", "Metal", nullptr);
+}
+
+//------------------------------------------------------------------------------
+void vtkMetalImageResliceMapper::ReleaseGraphicsResources(vtkWindow* win)
+{
+  this->Internals->Release();
+  this->Superclass::ReleaseGraphicsResources(win);
+}
+
+//------------------------------------------------------------------------------
+void vtkMetalImageResliceMapper::Render(vtkRenderer* ren, vtkImageSlice* prop)
+{
+  // Spike escape hatch: force the CPU implementation for reference captures.
+  const char* disable = std::getenv("VTK_METAL_RESLICE_DISABLE");
+  if (disable && disable[0] != '\0' && disable[0] != '0')
+  {
+    this->GPUUsedLastRender = false;
+    this->ResliceNeedUpdate = 1;
+    this->Superclass::Render(ren, prop);
+    return;
+  }
+
+  if (this->RenderGPU(ren, prop))
+  {
+    this->GPUUsedLastRender = true;
+    this->ResliceNeedUpdate = 0;
+    this->TimeToDraw = 0.0001;
+    return;
+  }
+
+  this->GPUUsedLastRender = false;
+  this->ResliceNeedUpdate = 1;
+  this->Superclass::Render(ren, prop);
+}
+
+//------------------------------------------------------------------------------
+bool vtkMetalImageResliceMapper::IsGPUCompatible(vtkRenderer* ren, vtkImageSlice* prop)
+{
+  if (!ren || !prop)
+  {
+    return false;
+  }
+  vtkImageData* input = this->GetInput();
+  vtkImageProperty* property = prop->GetProperty();
+  if (!input || !property || !this->ImageReslice)
+  {
+    return false;
+  }
+  if (this->GetInputConnection(0, 0) == nullptr)
+  {
+    return false;
+  }
+  const int components = input->GetNumberOfScalarComponents();
+  if (components < 1 || components > 4)
+  {
+    return false;
+  }
+  const int scalarType = input->GetScalarType();
+  if (!IsSupportedScalarType(scalarType))
+  {
+    return false;
+  }
+  vtkScalarsToColors* effectiveLut = property->GetLookupTable();
+  if (!effectiveLut)
+  {
+    effectiveLut = this->DefaultLookupTable;
+  }
+  const bool lutUpdatedByPipeline = (this->ImageReslice->GetLookupTable() == effectiveLut);
+  if (components > 1)
+  {
+    if (this->SeparateWindowLevelOperation ||
+      !IsMultiComponentVectorMode(effectiveLut, components))
+    {
+      return false;
+    }
+  }
+  if (this->ImageReslice->GetResliceAxes() || this->ImageReslice->GetResliceTransform())
+  {
+    return false;
+  }
+  if (this->ImageReslice->GetInterpolationMode() == VTK_RESLICE_CUBIC)
+  {
+    return false;
+  }
+  if (property->GetCheckerboard() || property->GetBacking() || this->Background)
+  {
+    return false;
+  }
+  if (property->GetInterpolationType() != VTK_NEAREST_INTERPOLATION &&
+    property->GetInterpolationType() != VTK_LINEAR_INTERPOLATION)
+  {
+    return false;
+  }
+  if (this->ImageReslice->GetOutputFormat() != VTK_RGBA)
+  {
+    return false;
+  }
+  if (ren->GetSelector())
+  {
+    return false;
+  }
+  if (this->DepthEnable == 0 && !this->ColorEnable)
+  {
+    return false;
+  }
+  int dims[3];
+  input->GetDimensions(dims);
+  if (dims[0] <= 0 || dims[1] <= 0 || dims[2] <= 0 ||
+    dims[0] > 2048 || dims[1] > 2048 || dims[2] > 2048)
+  {
+    return false;
+  }
+  if (vtkPlaneCollection* clipPlanes = this->GetClippingPlanes())
+  {
+    if (clipPlanes->GetNumberOfItems() > 6)
+    {
+      return false;
+    }
+  }
+  vtkScalarsToColors* lut = effectiveLut;
+  if (!lut)
+  {
+    return false;
+  }
+  if (!vtkLookupTable::SafeDownCast(lut) &&
+    std::strcmp(lut->GetClassName(), "vtkScalarsToColors") != 0)
+  {
+    return false;
+  }
+  vtkLookupTable* table = vtkLookupTable::SafeDownCast(lut);
+  const bool indexedLookup = table && table->GetIndexedLookup();
+  if (lutUpdatedByPipeline && !indexedLookup)
+  {
+    const double* rangePtr = lut->GetRange();
+    if (!(rangePtr[1] > rangePtr[0]))
+    {
+      return false;
+    }
+  }
+  else if (!lutUpdatedByPipeline && property->GetLookupTable() == nullptr)
+  {
+    if (!(property->GetColorWindow() > 0.0))
+    {
+      return false;
+    }
+  }
+  if (table)
+  {
+    if (table->GetNumberOfColors() <= 0)
+    {
+      return false;
+    }
+    if (indexedLookup)
+    {
+      int minValue = 0, denseWidth = 0;
+      if (!ValidateIndexedLookupTable(table, minValue, denseWidth))
+      {
+        return false;
+      }
+    }
+    else if (table->GetScale() != VTK_SCALE_LINEAR && table->GetScale() != VTK_SCALE_LOG10)
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+//------------------------------------------------------------------------------
+bool vtkMetalImageResliceMapper::Update(int port)
+{
+  // The GPU path always renders screen-resampled output so its fullscreen
+  // pass maps one fragment to one output pixel. During interaction the mapper
+  // exposes ResampleToScreenPixelsOff to reduce CPU work; for a compatible GPU
+  // render, keep the GPU path active by using the screen-resampled layout.
+  bool restoreResampleFlag = false;
+  if (!this->ResampleToScreenPixels)
+  {
+    if (this->IsGPUCompatible(this->GetCurrentRenderer(), this->GetCurrentProp()))
+    {
+      this->ResampleToScreenPixels = 1;
+      restoreResampleFlag = true;
+    }
+  }
+  bool ret = this->Superclass::Update(port);
+  if (restoreResampleFlag)
+  {
+    this->ResampleToScreenPixels = 0;
+  }
+  return ret;
+}
+
+//------------------------------------------------------------------------------
+bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop)
+{
+  vtkMetalRenderWindow* renWin = ren ? vtkMetalRenderWindow::SafeDownCast(ren->GetRenderWindow())
+                                     : nullptr;
+  if (!renWin)
+  {
+    return false;
+  }
+  id<MTLDevice> device = (id<MTLDevice>)renWin->GetMetalDevice();
+  id<MTLRenderCommandEncoder> encoder =
+    (id<MTLRenderCommandEncoder>)renWin->GetCurrentRenderCommandEncoder();
+  if (!device || !encoder || !this->InternalResampleToScreenPixels ||
+    !this->IsGPUCompatible(ren, prop))
+  {
+    return false;
+  }
+
+  vtkImageData* input = this->GetInput();
+  vtkImageProperty* property = prop->GetProperty();
+  double spacing[3];
+  double origin[3];
+  double direction[9];
+  input->GetSpacing(spacing);
+  input->GetOrigin(origin);
+  const double* dirPtr = input->GetDirectionMatrix()->GetData();
+  for (int i = 0; i < 9; ++i)
+  {
+    direction[i] = dirPtr[i];
+  }
+  int dims[3];
+  input->GetDimensions(dims);
+  int inputExtent[6];
+  input->GetExtent(inputExtent);
+  int scalarType = input->GetScalarType();
+  int components = input->GetNumberOfScalarComponents();
+
+  // Materialize upstream pipeline input without running ImageReslice itself.
+  if (vtkAlgorithm* producer = this->GetInputConnection(0, 0)->GetProducer())
+  {
+    producer->Update();
+  }
+
+  vtkScalarsToColors* lut = this->ImageReslice->GetLookupTable();
+  const double* rangePtr = lut->GetRange();
+  double range[2] = { rangePtr[0], rangePtr[1] };
+
+  // Build output-index -> input-index matrix exactly like vtkImageReslice::GetIndexMatrix.
+  double outOrigin[3], outSpacing[3], outDirection[9], inInvDirection[9];
+  this->ImageReslice->GetOutputOrigin(outOrigin);
+  this->ImageReslice->GetOutputSpacing(outSpacing);
+  const double* outDirPtr = this->ImageReslice->GetOutputDirection();
+  for (int i = 0; i < 9; ++i)
+  {
+    outDirection[i] = outDirPtr[i];
+  }
+  const double* inDirPtr = direction;
+  if (!IsIdentity3x3(inDirPtr))
+  {
+    vtkMatrix3x3::Invert(direction, inInvDirection);
+  }
+  else
+  {
+    vtkMatrix3x3::Identity(inInvDirection);
+  }
+  vtkNew<vtkMatrix4x4> inMatrix;
+  vtkNew<vtkMatrix4x4> outMatrix;
+  for (int i = 0; i < 3; ++i)
+  {
+    for (int j = 0; j < 3; ++j)
+    {
+      inMatrix->Element[i][j] = inInvDirection[3 * i + j] / spacing[i];
+      inMatrix->Element[i][3] -= inInvDirection[3 * i + j] * origin[j] / spacing[i];
+    }
+    for (int j = 0; j < 3; ++j)
+    {
+      outMatrix->Element[i][j] = outDirection[3 * i + j] * outSpacing[j];
+    }
+    outMatrix->Element[i][3] = outOrigin[i];
+  }
+  vtkNew<vtkMatrix4x4> indexMatrix;
+  MultiplyVTK(inMatrix, outMatrix, indexMatrix);
+
+  // World transform for depth: clip = VP * propMatrix * inputIndexToData * index.
+  vtkNew<vtkMatrix4x4> indexToData;
+  for (int i = 0; i < 4; ++i)
+  {
+    for (int j = 0; j < 4; ++j)
+    {
+      indexToData->Element[i][j] = 0.0;
+    }
+  }
+  for (int r = 0; r < 3; ++r)
+  {
+    for (int c = 0; c < 3; ++c)
+    {
+      indexToData->Element[r][c] = direction[3 * r + c] * spacing[c];
+    }
+    indexToData->Element[r][3] = origin[r];
+  }
+  indexToData->Element[3][3] = 1.0;
+  vtkNew<vtkMatrix4x4> propMatrix;
+  prop->GetMatrix(propMatrix);
+  vtkNew<vtkMatrix4x4> indexToWorld;
+  MultiplyVTK(propMatrix, indexToData, indexToWorld);
+
+  float vp[16];
+  vtkMetalCamera* metalCamera = vtkMetalCamera::SafeDownCast(ren->GetActiveCamera());
+  if (metalCamera)
+  {
+    const float* sceneData = static_cast<const float*>(metalCamera->GetCachedSceneTransforms());
+    const float* V = sceneData;
+    const float* P = sceneData + 16;
+    for (int c = 0; c < 4; ++c)
+    {
+      for (int r = 0; r < 4; ++r)
+      {
+        vp[c * 4 + r] = P[0 * 4 + r] * V[c * 4 + 0] + P[1 * 4 + r] * V[c * 4 + 1] +
+          P[2 * 4 + r] * V[c * 4 + 2] + P[3 * 4 + r] * V[c * 4 + 3];
+      }
+    }
+  }
+  else
+  {
+    int tileOrigin[2], tileSize[2];
+    ren->GetTiledSizeAndOrigin(&tileSize[0], &tileSize[1], &tileOrigin[0], &tileOrigin[1]);
+    vtkCamera* cam = ren->GetActiveCamera();
+    double aspect = (tileSize[1] > 0) ? static_cast<double>(tileSize[0]) / tileSize[1] : 1.0;
+    vtkMatrix4x4* V4 = cam->GetViewTransformMatrix();
+    vtkMatrix4x4* P4 = cam->GetProjectionTransformMatrix(aspect, 0.0, 1.0);
+    for (int c = 0; c < 4; ++c)
+    {
+      for (int r = 0; r < 4; ++r)
+      {
+        float sum = 0.0f;
+        for (int k = 0; k < 4; ++k)
+        {
+          sum += static_cast<float>(P4->GetElement(r, k)) *
+            static_cast<float>(V4->GetElement(k, c));
+        }
+        vp[c * 4 + r] = sum;
+      }
+    }
+  }
+  simd_float4x4 vpSimd;
+  memcpy(&vpSimd, vp, sizeof(vp));
+  simd_float4x4 indexToWorldSimd;
+  CopyVTKToSimdColumnMajor(indexToWorld, indexToWorldSimd);
+  simd_float4x4 inputIndexToClipSimd = MultiplySimd(vpSimd, indexToWorldSimd);
+  simd_float4x4 outputToInputSimd;
+  CopyVTKToSimdColumnMajor(indexMatrix, outputToInputSimd);
+
+  // Get/create and upload the 3D volume texture.
+  vtkDataArray* scalars = input->GetPointData()->GetScalars();
+  if (!scalars)
+  {
+    return false;
+  }
+  void* scalarPtr = scalars->GetVoidPointer(0);
+  vtkMTimeType scalarM = scalars->GetMTime();
+  bool needVolumeUpload = (this->Internals->CachedScalarArray != scalars ||
+    this->Internals->CachedScalarMTime != scalarM ||
+    this->Internals->CachedDims[0] != dims[0] ||
+    this->Internals->CachedDims[1] != dims[1] ||
+    this->Internals->CachedDims[2] != dims[2] ||
+    this->Internals->CachedScalarType != scalarType ||
+    this->Internals->CachedScalarComponents != components ||
+    this->Internals->CachedScalarPointer != scalarPtr ||
+    this->Internals->VolumeTexture == nil);
+  if (needVolumeUpload)
+  {
+    const size_t voxelCount =
+      static_cast<size_t>(dims[0]) * static_cast<size_t>(dims[1]) * static_cast<size_t>(dims[2]);
+    std::vector<unsigned char> stagingU8;
+    std::vector<unsigned short> stagingU16;
+    std::vector<float> stagingFloat;
+    MTLPixelFormat format = MTLPixelFormatR32Float;
+    size_t bytesPerPixel = sizeof(float);
+    float bias = 0.0f;
+    float scale = 1.0f;
+    const void* uploadPtr = scalarPtr;
+
+    if (components == 1)
+    {
+      switch (scalarType)
+      {
+        case VTK_UNSIGNED_CHAR:
+          format = MTLPixelFormatR8Unorm;
+          bytesPerPixel = 1;
+          scale = 255.0f;
+          break;
+        case VTK_CHAR:
+        case VTK_SIGNED_CHAR:
+        {
+          stagingU8.resize(voxelCount);
+          if (scalarType == VTK_CHAR)
+          {
+            const char* src = static_cast<const char*>(scalarPtr);
+            for (size_t i = 0; i < voxelCount; ++i)
+            {
+              stagingU8[i] = static_cast<unsigned char>(
+                static_cast<int>(static_cast<signed char>(src[i])) + 128);
+            }
+          }
+          else
+          {
+            const signed char* src = static_cast<const signed char*>(scalarPtr);
+            for (size_t i = 0; i < voxelCount; ++i)
+            {
+              stagingU8[i] = static_cast<unsigned char>(static_cast<int>(src[i]) + 128);
+            }
+          }
+          format = MTLPixelFormatR8Unorm;
+          bytesPerPixel = 1;
+          scale = 255.0f;
+          bias = -128.0f;
+          uploadPtr = stagingU8.data();
+          break;
+        }
+        case VTK_UNSIGNED_SHORT:
+          format = MTLPixelFormatR16Unorm;
+          bytesPerPixel = 2;
+          scale = 65535.0f;
+          break;
+        case VTK_SHORT:
+        {
+          stagingU16.resize(voxelCount);
+          const short* src = static_cast<const short*>(scalarPtr);
+          for (size_t i = 0; i < voxelCount; ++i)
+          {
+            stagingU16[i] = static_cast<unsigned short>(static_cast<int>(src[i]) + 32768);
+          }
+          format = MTLPixelFormatR16Unorm;
+          bytesPerPixel = 2;
+          scale = 65535.0f;
+          bias = -32768.0f;
+          uploadPtr = stagingU16.data();
+          break;
+        }
+        case VTK_FLOAT:
+          format = MTLPixelFormatR32Float;
+          bytesPerPixel = 4;
+          break;
+        case VTK_UNSIGNED_INT:
+        case VTK_INT:
+        case VTK_DOUBLE:
+        {
+          stagingFloat.resize(voxelCount);
+          if (scalarType == VTK_UNSIGNED_INT)
+          {
+            const unsigned int* src = static_cast<const unsigned int*>(scalarPtr);
+            for (size_t i = 0; i < voxelCount; ++i)
+            {
+              stagingFloat[i] = static_cast<float>(src[i]);
+            }
+          }
+          else if (scalarType == VTK_INT)
+          {
+            const int* src = static_cast<const int*>(scalarPtr);
+            for (size_t i = 0; i < voxelCount; ++i)
+            {
+              stagingFloat[i] = static_cast<float>(src[i]);
+            }
+          }
+          else
+          {
+            const double* src = static_cast<const double*>(scalarPtr);
+            for (size_t i = 0; i < voxelCount; ++i)
+            {
+              stagingFloat[i] = static_cast<float>(src[i]);
+            }
+          }
+          format = MTLPixelFormatR32Float;
+          bytesPerPixel = 4;
+          uploadPtr = stagingFloat.data();
+          break;
+        }
+        default:
+          return false;
+      }
+    }
+    else
+    {
+      if (scalarType == VTK_UNSIGNED_CHAR)
+      {
+        format = MTLPixelFormatRGBA8Unorm;
+        bytesPerPixel = 4;
+        scale = 255.0f;
+        if (components == 4)
+        {
+          uploadPtr = scalarPtr;
+        }
+        else
+        {
+          stagingU8.resize(voxelCount * 4);
+          ExpandToRGBA8(static_cast<const unsigned char*>(scalarPtr), stagingU8.data(),
+            voxelCount, components, 255);
+          uploadPtr = stagingU8.data();
+        }
+      }
+      else if (scalarType == VTK_UNSIGNED_SHORT)
+      {
+        format = MTLPixelFormatRGBA16Unorm;
+        bytesPerPixel = 8;
+        scale = 65535.0f;
+        if (components == 4)
+        {
+          uploadPtr = scalarPtr;
+        }
+        else
+        {
+          stagingU16.resize(voxelCount * 4);
+          ExpandToRGBA16(static_cast<const unsigned short*>(scalarPtr), stagingU16.data(),
+            voxelCount, components, 65535);
+          uploadPtr = stagingU16.data();
+        }
+      }
+      else
+      {
+        // Vector data in any other scalar type is expanded to RGBA float.
+        format = MTLPixelFormatRGBA32Float;
+        bytesPerPixel = 16;
+        scale = 1.0f;
+        if (scalarType == VTK_FLOAT && components == 4)
+        {
+          uploadPtr = scalarPtr;
+        }
+        else
+        {
+          stagingFloat.resize(voxelCount * 4);
+          switch (scalarType)
+          {
+            case VTK_FLOAT:
+              ExpandToRGBAFloat(
+                static_cast<const float*>(scalarPtr), stagingFloat.data(), voxelCount, components);
+              break;
+            case VTK_CHAR:
+              ExpandToRGBAFloat(
+                static_cast<const char*>(scalarPtr), stagingFloat.data(), voxelCount, components);
+              break;
+            case VTK_SIGNED_CHAR:
+              ExpandToRGBAFloat(static_cast<const signed char*>(scalarPtr), stagingFloat.data(),
+                voxelCount, components);
+              break;
+            case VTK_SHORT:
+              ExpandToRGBAFloat(
+                static_cast<const short*>(scalarPtr), stagingFloat.data(), voxelCount, components);
+              break;
+            case VTK_UNSIGNED_INT:
+              ExpandToRGBAFloat(static_cast<const unsigned int*>(scalarPtr), stagingFloat.data(),
+                voxelCount, components);
+              break;
+            case VTK_INT:
+              ExpandToRGBAFloat(
+                static_cast<const int*>(scalarPtr), stagingFloat.data(), voxelCount, components);
+              break;
+            case VTK_DOUBLE:
+              ExpandToRGBAFloat(
+                static_cast<const double*>(scalarPtr), stagingFloat.data(), voxelCount, components);
+              break;
+            default:
+              return false;
+          }
+          uploadPtr = stagingFloat.data();
+        }
+      }
+    }
+
+    MTLTextureDescriptor* desc = [[MTLTextureDescriptor alloc] init];
+    desc.textureType = MTLTextureType3D;
+    desc.pixelFormat = format;
+    desc.width = static_cast<NSUInteger>(dims[0]);
+    desc.height = static_cast<NSUInteger>(dims[1]);
+    desc.depth = static_cast<NSUInteger>(dims[2]);
+    desc.mipmapLevelCount = 1;
+    desc.usage = MTLTextureUsageShaderRead;
+    desc.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:desc];
+    [desc release];
+    if (!tex)
+    {
+      return false;
+    }
+    MTLRegion region = MTLRegionMake3D(0, 0, 0,
+      static_cast<NSUInteger>(dims[0]), static_cast<NSUInteger>(dims[1]),
+      static_cast<NSUInteger>(dims[2]));
+    NSUInteger rowBytes = static_cast<NSUInteger>(dims[0]) * bytesPerPixel;
+    NSUInteger imageBytes = rowBytes * static_cast<NSUInteger>(dims[1]);
+    [tex replaceRegion:region
+           mipmapLevel:0
+                 slice:0
+             withBytes:uploadPtr
+           bytesPerRow:rowBytes
+         bytesPerImage:imageBytes];
+    vtkMetalMRC::ReleaseAndNil(this->Internals->VolumeTexture);
+    this->Internals->VolumeTexture = tex;
+    this->Internals->CachedScalarArray = scalars;
+    this->Internals->CachedScalarMTime = scalarM;
+    this->Internals->CachedDims[0] = dims[0];
+    this->Internals->CachedDims[1] = dims[1];
+    this->Internals->CachedDims[2] = dims[2];
+    this->Internals->CachedScalarType = scalarType;
+    this->Internals->CachedScalarComponents = components;
+    this->Internals->CachedScalarPointer = scalarPtr;
+    this->Internals->ScalarBias = bias;
+    this->Internals->ScalarScale = scale;
+  }
+
+  // LUT: default grayscale ramp, non-indexed vtkLookupTable (linear/log10),
+  // or integer-bounded indexed vtkLookupTable.
+  int lutMode = 0;
+  double lutRange[2] = { range[0], range[1] };
+  double lutAlpha = std::clamp(lut->GetAlpha(), 0.0, 1.0);
+  int numColors = 0;
+  int lutScaleLog = 0;
+  int useBelowRangeColor = 0;
+  int useAboveRangeColor = 0;
+  int indexedMin = 0;
+  simd_float4 belowColor = simd_make_float4(0, 0, 0, 1);
+  simd_float4 aboveColor = simd_make_float4(1, 1, 1, 1);
+  if (vtkLookupTable* table = vtkLookupTable::SafeDownCast(lut))
+  {
+    if (table->GetNumberOfColors() <= 0)
+    {
+      return false;
+    }
+    if (table->GetIndexedLookup())
+    {
+      int minValue = 0, denseWidth = 0;
+      if (!ValidateIndexedLookupTable(table, minValue, denseWidth))
+      {
+        return false;
+      }
+      lutMode = 2;
+      indexedMin = minValue;
+      numColors = denseWidth;
+      bool needLutUpload = (this->Internals->LutTexture == nil ||
+        this->Internals->CachedLut != lut ||
+        this->Internals->CachedLutMTime != lut->GetMTime() ||
+        this->Internals->CachedLutColors != numColors ||
+        this->Internals->CachedLutMode != lutMode ||
+        this->Internals->CachedLutDenseWidth != denseWidth ||
+        this->Internals->CachedLutIndexedMin != minValue);
+      if (needLutUpload)
+      {
+        NSUInteger width = static_cast<NSUInteger>(denseWidth + 1);
+        MTLTextureDescriptor* lutDesc = [[MTLTextureDescriptor alloc] init];
+        lutDesc.textureType = MTLTextureType2D;
+        lutDesc.pixelFormat = MTLPixelFormatRGBA8Unorm;
+        lutDesc.width = width;
+        lutDesc.height = 1;
+        lutDesc.mipmapLevelCount = 1;
+        lutDesc.usage = MTLTextureUsageShaderRead;
+        lutDesc.storageMode = MTLStorageModeShared;
+        id<MTLTexture> tex = [device newTextureWithDescriptor:lutDesc];
+        [lutDesc release];
+        if (!tex)
+        {
+          return false;
+        }
+        unsigned char nanBytes[4];
+        vtkLookupTable::GetColorAsUnsignedChars(table->GetNanColor(), nanBytes);
+        unsigned char* pixels = new unsigned char[static_cast<size_t>(width) * 4];
+        for (int k = 0; k < denseWidth; ++k)
+        {
+          const double scalar = static_cast<double>(minValue + k);
+          const vtkIdType idx =
+            table->GetAnnotatedValueIndexInternal(vtkVariant(scalar));
+          const unsigned char* c = (idx < 0) ? nanBytes : table->GetPointer(idx);
+          memcpy(pixels + static_cast<size_t>(k) * 4, c, 4);
+        }
+        memcpy(pixels + static_cast<size_t>(denseWidth) * 4, nanBytes, 4);
+        MTLRegion reg = MTLRegionMake2D(0, 0, width, 1);
+        [tex replaceRegion:reg mipmapLevel:0 withBytes:pixels bytesPerRow:width * 4];
+        delete[] pixels;
+        vtkMetalMRC::ReleaseAndNil(this->Internals->LutTexture);
+        this->Internals->LutTexture = tex;
+        this->Internals->CachedLut = lut;
+        this->Internals->CachedLutMTime = lut->GetMTime();
+        this->Internals->CachedLutColors = numColors;
+        this->Internals->CachedLutMode = lutMode;
+        this->Internals->CachedLutDenseWidth = denseWidth;
+        this->Internals->CachedLutIndexedMin = minValue;
+      }
+    }
+    else
+    {
+      lutMode = 1;
+      const double* tableRange = table->GetTableRange();
+      lutRange[0] = tableRange[0];
+      lutRange[1] = tableRange[1];
+      lutScaleLog = (table->GetScale() == VTK_SCALE_LOG10) ? 1 : 0;
+      useBelowRangeColor = table->GetUseBelowRangeColor() ? 1 : 0;
+      useAboveRangeColor = table->GetUseAboveRangeColor() ? 1 : 0;
+      numColors = static_cast<int>(table->GetNumberOfColors());
+      double below[4], above[4];
+      table->GetBelowRangeColor(below);
+      table->GetAboveRangeColor(above);
+      ReadLUTColor(below, belowColor);
+      ReadLUTColor(above, aboveColor);
+      unsigned char* src = table->GetPointer(0);
+      if (!src)
+      {
+        return false;
+      }
+      bool needLutUpload = (this->Internals->LutTexture == nil ||
+        this->Internals->CachedLut != lut ||
+        this->Internals->CachedLutMTime != lut->GetMTime() ||
+        this->Internals->CachedLutColors != numColors ||
+        this->Internals->CachedLutMode != lutMode);
+      if (needLutUpload)
+      {
+        // LUT entries: [0] below color, [1..numColors] table colors, [numColors+1] above color.
+        NSUInteger width = static_cast<NSUInteger>(numColors + 2);
+        MTLTextureDescriptor* lutDesc = [[MTLTextureDescriptor alloc] init];
+        lutDesc.textureType = MTLTextureType2D;
+        lutDesc.pixelFormat = MTLPixelFormatRGBA8Unorm;
+        lutDesc.width = width;
+        lutDesc.height = 1;
+        lutDesc.mipmapLevelCount = 1;
+        lutDesc.usage = MTLTextureUsageShaderRead;
+        lutDesc.storageMode = MTLStorageModeShared;
+        id<MTLTexture> tex = [device newTextureWithDescriptor:lutDesc];
+        [lutDesc release];
+        if (!tex)
+        {
+          return false;
+        }
+        unsigned char belowBytes[4], aboveBytes[4];
+        vtkLookupTable::GetColorAsUnsignedChars(table->GetBelowRangeColor(), belowBytes);
+        vtkLookupTable::GetColorAsUnsignedChars(table->GetAboveRangeColor(), aboveBytes);
+        unsigned char* pixels = new unsigned char[width * 4];
+        for (int c = 0; c < 4; ++c)
+        {
+          pixels[c] = table->GetUseBelowRangeColor() ? belowBytes[c] : src[c];
+        }
+        for (int i = 0; i < numColors; ++i)
+        {
+          for (int c = 0; c < 4; ++c)
+          {
+            pixels[(i + 1) * 4 + c] = src[i * 4 + c];
+          }
+        }
+        for (int c = 0; c < 4; ++c)
+        {
+          pixels[(numColors + 1) * 4 + c] = table->GetUseAboveRangeColor()
+            ? aboveBytes[c]
+            : src[(numColors - 1) * 4 + c];
+        }
+        MTLRegion reg = MTLRegionMake2D(0, 0, width, 1);
+        [tex replaceRegion:reg mipmapLevel:0 withBytes:pixels bytesPerRow:width * 4];
+        delete[] pixels;
+        vtkMetalMRC::ReleaseAndNil(this->Internals->LutTexture);
+        this->Internals->LutTexture = tex;
+        this->Internals->CachedLut = lut;
+        this->Internals->CachedLutMTime = lut->GetMTime();
+        this->Internals->CachedLutColors = numColors;
+        this->Internals->CachedLutMode = lutMode;
+        this->Internals->CachedLutDenseWidth = 0;
+        this->Internals->CachedLutIndexedMin = 0;
+      }
+    }
+  }
+  else
+  {
+    // base vtkScalarsToColors: grayscale ramp over range.
+    belowColor = simd_make_float4(0, 0, 0, 1);
+    aboveColor = simd_make_float4(1, 1, 1, 1);
+  }
+  if (!this->Internals->LutTexture)
+  {
+    // The fragment shader always declares the LUT texture/sampler arguments;
+    // bind a 1x1 placeholder when mode 0 does not use them.
+    MTLTextureDescriptor* d = [[MTLTextureDescriptor alloc] init];
+    d.textureType = MTLTextureType2D;
+    d.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    d.width = 1;
+    d.height = 1;
+    d.mipmapLevelCount = 1;
+    d.usage = MTLTextureUsageShaderRead;
+    d.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:d];
+    [d release];
+    if (!tex)
+    {
+      return false;
+    }
+    unsigned char white[4] = { 255, 255, 255, 255 };
+    MTLRegion reg = MTLRegionMake2D(0, 0, 1, 1);
+    [tex replaceRegion:reg mipmapLevel:0 withBytes:white bytesPerRow:4];
+    this->Internals->LutTexture = tex;
+  }
+
+  // Pipeline / buffers.
+  int sampleCount = renWin->GetEffectiveSampleCount();
+  if (!this->Internals->LinearSampler || !this->Internals->NearestSampler)
+  {
+    MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
+    sd.minFilter = MTLSamplerMinMagFilterLinear;
+    sd.magFilter = MTLSamplerMinMagFilterLinear;
+    sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    sd.rAddressMode = MTLSamplerAddressModeClampToEdge;
+    if (!this->Internals->LinearSampler)
+    {
+      this->Internals->LinearSampler = [device newSamplerStateWithDescriptor:sd];
+    }
+    sd.minFilter = MTLSamplerMinMagFilterNearest;
+    sd.magFilter = MTLSamplerMinMagFilterNearest;
+    if (!this->Internals->NearestSampler)
+    {
+      this->Internals->NearestSampler = [device newSamplerStateWithDescriptor:sd];
+    }
+    [sd release];
+    if (!this->Internals->LinearSampler || !this->Internals->NearestSampler)
+    {
+      return false;
+    }
+  }
+  if (!this->Internals->Pipeline || this->Internals->PipelineSampleCount != sampleCount)
+  {
+    id<MTLLibrary> library = (id<MTLLibrary>)renWin->GetSharedShaderLibrary();
+    if (!library)
+    {
+      return false;
+    }
+    id<MTLFunction> vfn = [library newFunctionWithName:@"vertex_mpr_reslice_main"];
+    id<MTLFunction> ffn = [library newFunctionWithName:@"fragment_mpr_reslice_main"];
+    if (!vfn || !ffn)
+    {
+      [vfn release];
+      [ffn release];
+      return false;
+    }
+    MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.vertexFunction = vfn;
+    pd.fragmentFunction = ffn;
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    pd.rasterSampleCount = static_cast<NSUInteger>(std::max(1, sampleCount));
+    pd.colorAttachments[0].blendingEnabled = YES;
+    pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    pd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+    pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    pd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+    NSError* err = nil;
+    id<MTLRenderPipelineState> pipeline =
+      [device newRenderPipelineStateWithDescriptor:pd error:&err];
+    [pd release];
+    [vfn release];
+    [ffn release];
+    if (!pipeline)
+    {
+      vtkErrorMacro(<< "MPR reslice pipeline: " << [[err localizedDescription] UTF8String]);
+      return false;
+    }
+    vtkMetalMRC::ReleaseAndNil(this->Internals->Pipeline);
+    this->Internals->Pipeline = pipeline;
+    this->Internals->PipelineSampleCount = sampleCount;
+  }
+  if (!this->Internals->UniformBuffer)
+  {
+    this->Internals->UniformBuffer =
+      [device newBufferWithLength:sizeof(MPRResliceUniforms)
+                          options:MTLResourceStorageModeShared];
+    if (!this->Internals->UniformBuffer)
+    {
+      return false;
+    }
+  }
+
+  // Viewport/tile info (window coords: VTK lower-left, Metal top-left).
+  int tileOrigin[2], tileSize[2];
+  ren->GetTiledSizeAndOrigin(&tileSize[0], &tileSize[1], &tileOrigin[0], &tileOrigin[1]);
+  int* winSize = renWin->GetSize();
+  float drawableH = static_cast<float>(winSize[1]);
+  // Convert VTK top-left? GetTiledSizeAndOrigin origin is lower-left in window pixels;
+  // cached vtkMetalCamera viewport stores Metal top-left origin. Use same convention.
+  float metalOriginX = static_cast<float>(tileOrigin[0]);
+  float metalOriginY = drawableH - static_cast<float>(tileOrigin[1] + tileSize[1]);
+  int outExt[6];
+  this->ImageReslice->GetOutputExtent(outExt);
+  int outXSize = outExt[1] - outExt[0] + 1;
+  int outYSize = outExt[3] - outExt[2] + 1;
+
+  MPRResliceUniforms u;
+  memset(&u, 0, sizeof(u));
+  u.outputToInput = outputToInputSimd;
+  u.inputIndexToClip = inputIndexToClipSimd;
+  u.slabStep = simd_make_float4(
+    static_cast<float>(indexMatrix->GetElement(0, 2)),
+    static_cast<float>(indexMatrix->GetElement(1, 2)),
+    static_cast<float>(indexMatrix->GetElement(2, 2)), 0.0f);
+  u.volumeDims = simd_make_float4(
+    static_cast<float>(dims[0]), static_cast<float>(dims[1]), static_cast<float>(dims[2]), 0.0f);
+  int slabCount = this->ImageReslice->GetSlabNumberOfSlices();
+  if (slabCount < 1)
+  {
+    slabCount = 1;
+  }
+  u.params = simd_make_float4(static_cast<float>(slabCount),
+    static_cast<float>(this->ImageReslice->GetSlabMode()),
+    static_cast<float>(this->ImageReslice->GetSlabTrapezoidIntegration() ? 1 : 0),
+    static_cast<float>(this->ImageReslice->GetScalarScale()));
+  float borderTol = this->Border ? static_cast<float>(this->ImageReslice->GetBorderThickness())
+                                 : 7.62939453125e-06f;
+  bool nearest = (property->GetInterpolationType() == VTK_NEAREST_INTERPOLATION) ||
+    (this->ImageReslice->GetInterpolationMode() == VTK_RESLICE_NEAREST);
+  u.sampling = simd_make_float4(nearest ? 1.0f : 0.0f, borderTol,
+    this->Internals->ScalarBias, static_cast<float>(property->GetOpacity()));
+  u.textureInfo = simd_make_float4(this->Internals->ScalarScale, 0.0f, 0.0f, 0.0f);
+  u.lutInfo = simd_make_float4(static_cast<float>(lutMode),
+    static_cast<float>(lutRange[0]), static_cast<float>(lutRange[1]),
+    static_cast<float>(lutAlpha));
+  u.lutInfo2 = simd_make_float4(static_cast<float>(numColors),
+    static_cast<float>(useBelowRangeColor), static_cast<float>(lutScaleLog),
+    static_cast<float>(useAboveRangeColor));
+  u.lutBelow = belowColor;
+  u.lutAbove = aboveColor;
+  u.viewportInfo = simd_make_float4(metalOriginX, metalOriginY,
+    static_cast<float>(tileSize[0]), static_cast<float>(tileSize[1]));
+  u.outputInfo = simd_make_float4(static_cast<float>(outXSize), static_cast<float>(outYSize),
+    1.0f, 0.0f);
+  u.textureInfo2 = simd_make_float4(static_cast<float>(inputExtent[0]),
+    static_cast<float>(inputExtent[2]), static_cast<float>(inputExtent[4]),
+    static_cast<float>(components));
+  u.lutInfo3 = simd_make_float4(static_cast<float>(indexedMin), 0.0f, 0.0f, 0.0f);
+
+  MPRResliceClipPlanes clip;
+  memset(&clip, 0, sizeof(clip));
+  if (vtkPlaneCollection* planes = this->GetClippingPlanes())
+  {
+    int n = 0;
+    planes->InitTraversal();
+    vtkPlane* plane = nullptr;
+    while ((plane = planes->GetNextItem()) != nullptr && n < 6)
+    {
+      double originW[3], normalW[3];
+      plane->GetOrigin(originW);
+      plane->GetNormal(normalW);
+      double normalI[3] = { 0.0, 0.0, 0.0 };
+      double offset = 0.0;
+      for (int r = 0; r < 3; ++r)
+      {
+        for (int c = 0; c < 3; ++c)
+        {
+          normalI[c] += indexToWorld->GetElement(r, c) * normalW[r];
+        }
+        offset += indexToWorld->GetElement(r, 3) * normalW[r];
+      }
+      offset -= normalW[0] * originW[0] + normalW[1] * originW[1] + normalW[2] * originW[2];
+      const double norm =
+        std::sqrt(normalI[0] * normalI[0] + normalI[1] * normalI[1] + normalI[2] * normalI[2]);
+      if (norm > 1e-12)
+      {
+        clip.planes[n] = simd_make_float4(static_cast<float>(normalI[0] / norm),
+          static_cast<float>(normalI[1] / norm), static_cast<float>(normalI[2] / norm),
+          static_cast<float>(offset / norm));
+        ++n;
+      }
+    }
+    clip.numClipPlanes = n;
+  }
+  u.clipPlanes = clip;
+
+  memcpy([this->Internals->UniformBuffer contents], &u, sizeof(u));
+
+  [encoder setRenderPipelineState:this->Internals->Pipeline];
+  if (!this->DepthEnable)
+  {
+    // Keep renderer's bound depth state (opaque pass LessEqual/write=YES). A
+    // read-only state is not required for the initial scalar prototype.
+  }
+  [encoder setCullMode:MTLCullModeNone];
+  [encoder setFragmentBuffer:this->Internals->UniformBuffer offset:0 atIndex:0];
+  [encoder setFragmentTexture:this->Internals->VolumeTexture atIndex:0];
+  if (this->Internals->LutTexture)
+  {
+    [encoder setFragmentTexture:this->Internals->LutTexture atIndex:1];
+  }
+  [encoder setFragmentSamplerState:nearest ? this->Internals->NearestSampler
+                                         : this->Internals->LinearSampler
+                                  atIndex:0];
+  id<MTLSamplerState> lutSampler = this->Internals->NearestSampler;
+  [encoder setFragmentSamplerState:lutSampler atIndex:1];
+  [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+  return true;
+}
+
+//------------------------------------------------------------------------------
+void vtkMetalImageResliceMapper::PrintSelf(ostream& os, vtkIndent indent)
+{
+  this->Superclass::PrintSelf(os, indent);
+}
+
+VTK_ABI_NAMESPACE_END
