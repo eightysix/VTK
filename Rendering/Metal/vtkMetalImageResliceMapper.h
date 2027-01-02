@@ -49,6 +49,9 @@ public:
 
   void Render(vtkRenderer* ren, vtkImageSlice* prop) override;
   void ReleaseGraphicsResources(vtkWindow*) override;
+  double* GetBounds() override;
+  void GetBounds(double bounds[6]) override { this->Superclass::GetBounds(bounds); }
+  bool Update(int port) override;
 
   ///@{
   /**
@@ -63,10 +66,11 @@ protected:
   ~vtkMetalImageResliceMapper() override;
 
   bool RenderGPU(vtkRenderer* ren, vtkImageSlice* prop);
-  bool Update(int port) override;
+  void SyncInputInformation();
 
 private:
   bool GPUUsedLastRender = false;
+  bool RenderInfoFresh = false;
   vtkMetalImageResliceMapper(const vtkMetalImageResliceMapper&) = delete;
   void operator=(const vtkMetalImageResliceMapper&) = delete;
 

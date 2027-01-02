@@ -243,6 +243,21 @@ protected:
   void UpdatePolygonCoords(vtkRenderer* ren);
 
   /**
+   * Update the mapper/render-dependent reslice information for a render pass.
+   * This performs the camera, matrix, polygon, reslice, interpolation and color
+   * updates without invoking the downstream vtkImageReslice pipeline.  GPU
+   * mappers can use it to keep their render inputs current without running
+   * the CPU reslice information pass.
+   */
+  void UpdateRenderInformation(vtkRenderer* ren, vtkImageSlice* prop);
+
+  /**
+   * Update the interactive/full-quality resample mode for the current render
+   * pass (shared by the CPU and GPU update paths).
+   */
+  void PrepareResampleMode();
+
+  /**
    * Polygon in slice coordinates used for off-screen/texture rendering.
    */
   vtkPoints* GetPolygonPoints() const;

@@ -204,7 +204,7 @@ void vtkImageResliceMapper::Render(vtkRenderer* ren, vtkImageSlice* prop)
 }
 
 //------------------------------------------------------------------------------
-bool vtkImageResliceMapper::Update(int port)
+void vtkImageResliceMapper::PrepareResampleMode()
 {
   // I don't like to override Update, or call Modified() in Update,
   // but this allows updates to be forced where MTimes can't be used
@@ -282,6 +282,12 @@ bool vtkImageResliceMapper::Update(int port)
   {
     this->Modified();
   }
+}
+
+//------------------------------------------------------------------------------
+bool vtkImageResliceMapper::Update(int port)
+{
+  this->PrepareResampleMode();
 
   bool ret = this->Superclass::Update(port);
   this->UpdateTime.Modified();
@@ -313,6 +319,113 @@ vtkTypeBool vtkImageResliceMapper::Update(vtkInformation*)
 }
 
 //------------------------------------------------------------------------------
+void vtkImageResliceMapper::UpdateRenderInformation(vtkRenderer* ren, vtkImageSlice* prop)
+{
+  if (!ren || !prop)
+  {
+    return;
+  }
+
+  vtkImageProperty* property = prop->GetProperty();
+
+  // Get point/normal from camera
+  if (this->SliceFacesCamera || this->SliceAtFocalPoint)
+  {
+    vtkCamera* camera = ren->GetActiveCamera();
+
+    if (this->SliceFacesCamera)
+    {
+      double normal[3];
+      camera->GetDirectionOfProjection(normal);
+      normal[0] = -normal[0];
+      normal[1] = -normal[1];
+      normal[2] = -normal[2];
+      this->SlicePlane->SetNormal(normal);
+    }
+
+    if (this->SliceAtFocalPoint)
+    {
+      double point[4];
+      camera->GetFocalPoint(point);
+
+      if (this->JumpToNearestSlice)
+      {
+        double normal[4];
+        this->SlicePlane->GetNormal(normal);
+        normal[3] = -vtkMath::Dot(point, normal);
+        point[3] = 1.0;
+
+        // convert normal from world to image coordinates
+        double worldToData[16];
+        vtkMatrix4x4* dataToWorld = this->GetDataToWorldMatrix();
+        vtkMatrix4x4::Transpose(dataToWorld->GetData(), worldToData);
+        vtkMatrix4x4::MultiplyPoint(worldToData, normal, normal);
+        double dataToImage[9];
+        vtkMatrix3x3::Transpose(this->DataDirection, dataToImage);
+        vtkMatrix3x3::MultiplyPoint(dataToImage, normal, normal);
+
+        // find the slice orientation from the normal
+        int k = 0;
+        double maxsq = 0;
+        double sumsq = 0;
+        for (int i = 0; i < 3; i++)
+        {
+          double tmpsq = normal[i] * normal[i];
+          sumsq += tmpsq;
+          if (tmpsq > maxsq)
+          {
+            maxsq = tmpsq;
+            k = i;
+          }
+        }
+
+        // make sure slice is aligned with image, i.e. not oblique
+        if ((1.0 - maxsq / sumsq) < 1e-12)
+        {
+          // get the point in image coordinates
+          vtkMatrix4x4::Invert(dataToWorld->GetData(), worldToData);
+          vtkMatrix4x4::MultiplyPoint(worldToData, point, point);
+          vtkMath::Subtract(point, this->DataOrigin, point);
+          vtkMatrix3x3::Invert(this->DataDirection, dataToImage);
+          vtkMatrix3x3::MultiplyPoint(dataToImage, point, point);
+
+          // set the point to lie exactly on a slice
+          double z = point[k] / this->DataSpacing[k];
+          if (z > VTK_INT_MIN && z < VTK_INT_MAX)
+          {
+            int j = vtkMath::Floor(z + 0.5);
+            point[k] = j * this->DataSpacing[k];
+          }
+
+          // convert back to world coordinates
+          vtkMatrix3x3::MultiplyPoint(this->DataDirection, point, point);
+          vtkMath::Add(point, this->DataOrigin, point);
+          dataToWorld->MultiplyPoint(point, point);
+        }
+      }
+
+      this->SlicePlane->SetOrigin(point);
+    }
+
+  } // end of "Get point/normal from camera"
+
+  // set the matrices
+  this->UpdateResliceMatrix(ren, prop);
+
+  // update the coords for the polygon to be textured
+  this->UpdatePolygonCoords(ren);
+
+  // set the reslice spacing/origin/extent/axes
+  this->UpdateResliceInformation(ren);
+
+  // set the reslice bits related to the property
+  this->UpdateResliceInterpolation(property);
+
+  // update anything related to the image coloring
+  this->UpdateColorInformation(property);
+}
+
+//------------------------------------------------------------------------------
 vtkTypeBool vtkImageResliceMapper::ProcessRequest(
   vtkInformation* request, vtkInformationVector** inputVector, vtkInformationVector* outputVector)
 {
@@ -324,107 +437,7 @@ vtkTypeBool vtkImageResliceMapper::ProcessRequest(
     // need the prop and renderer
     vtkImageSlice* prop = this->GetCurrentProp();
     vtkRenderer* ren = this->GetCurrentRenderer();
-
-    if (ren && prop)
-    {
-      vtkImageProperty* property = prop->GetProperty();
-
-      // Get point/normal from camera
-      if (this->SliceFacesCamera || this->SliceAtFocalPoint)
-      {
-        vtkCamera* camera = ren->GetActiveCamera();
-
-        if (this->SliceFacesCamera)
-        {
-          double normal[3];
-          camera->GetDirectionOfProjection(normal);
-          normal[0] = -normal[0];
-          normal[1] = -normal[1];
-          normal[2] = -normal[2];
-          this->SlicePlane->SetNormal(normal);
-        }
-
-        if (this->SliceAtFocalPoint)
-        {
-          double point[4];
-          camera->GetFocalPoint(point);
-
-          if (this->JumpToNearestSlice)
-          {
-            double normal[4];
-            this->SlicePlane->GetNormal(normal);
-            normal[3] = -vtkMath::Dot(point, normal);
-            point[3] = 1.0;
-
-            // convert normal from world to image coordinates
-            double worldToData[16];
-            vtkMatrix4x4* dataToWorld = this->GetDataToWorldMatrix();
-            vtkMatrix4x4::Transpose(dataToWorld->GetData(), worldToData);
-            vtkMatrix4x4::MultiplyPoint(worldToData, normal, normal);
-            double dataToImage[9];
-            vtkMatrix3x3::Transpose(this->DataDirection, dataToImage);
-            vtkMatrix3x3::MultiplyPoint(dataToImage, normal, normal);
-
-            // find the slice orientation from the normal
-            int k = 0;
-            double maxsq = 0;
-            double sumsq = 0;
-            for (int i = 0; i < 3; i++)
-            {
-              double tmpsq = normal[i] * normal[i];
-              sumsq += tmpsq;
-              if (tmpsq > maxsq)
-              {
-                maxsq = tmpsq;
-                k = i;
-              }
-            }
-
-            // make sure slice is aligned with image, i.e. not oblique
-            if ((1.0 - maxsq / sumsq) < 1e-12)
-            {
-              // get the point in image coordinates
-              vtkMatrix4x4::Invert(dataToWorld->GetData(), worldToData);
-              vtkMatrix4x4::MultiplyPoint(worldToData, point, point);
-              vtkMath::Subtract(point, this->DataOrigin, point);
-              vtkMatrix3x3::Invert(this->DataDirection, dataToImage);
-              vtkMatrix3x3::MultiplyPoint(dataToImage, point, point);
-
-              // set the point to lie exactly on a slice
-              double z = point[k] / this->DataSpacing[k];
-              if (z > VTK_INT_MIN && z < VTK_INT_MAX)
-              {
-                int j = vtkMath::Floor(z + 0.5);
-                point[k] = j * this->DataSpacing[k];
-              }
-
-              // convert back to world coordinates
-              vtkMatrix3x3::MultiplyPoint(this->DataDirection, point, point);
-              vtkMath::Add(point, this->DataOrigin, point);
-              dataToWorld->MultiplyPoint(point, point);
-            }
-          }
-
-          this->SlicePlane->SetOrigin(point);
-        }
-
-      } // end of "Get point/normal from camera"
-
-      // set the matrices
-      this->UpdateResliceMatrix(ren, prop);
-
-      // update the coords for the polygon to be textured
-      this->UpdatePolygonCoords(ren);
-
-      // set the reslice spacing/origin/extent/axes
-      this->UpdateResliceInformation(ren);
-
-      // set the reslice bits related to the property
-      this->UpdateResliceInterpolation(property);
-
-      // update anything related to the image coloring
-      this->UpdateColorInformation(property);
-    }
+    this->UpdateRenderInformation(ren, prop);
 
     // set the number of threads to use when executing
     this->ImageReslice->SetNumberOfThreads(this->NumberOfThreads);

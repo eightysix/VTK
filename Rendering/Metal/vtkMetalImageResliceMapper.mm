@@ -24,6 +24,7 @@
 #include "vtkNew.h"
 #include "vtkMatrix3x3.h"
 #include "vtkMatrix4x4.h"
+#include "vtkMath.h"
 #include "vtkPoints.h"
 #include "vtkObjectFactory.h"
 #include "vtkOverrideAttribute.h"
@@ -968,6 +969,105 @@ void vtkMetalImageResliceMapper::ReleaseGraphicsResources(vtkWindow* win)
 }
 
 //------------------------------------------------------------------------------
+double* vtkMetalImageResliceMapper::GetBounds()
+{
+  vtkImageData* input = this->GetInput();
+  if (!input)
+  {
+    vtkMath::UninitializeBounds(this->Bounds);
+    return this->Bounds;
+  }
+
+  int extent[6];
+  input->GetExtent(extent);
+  double spacing[3];
+  double origin[3];
+  input->GetSpacing(spacing);
+  input->GetOrigin(origin);
+  const double* direction = input->GetDirectionMatrix()->GetData();
+  const double border = 0.5 * (this->Border != 0);
+  const double lo[3] = { extent[0] - border, extent[2] - border, extent[4] - border };
+  const double hi[3] = { extent[1] + border, extent[3] + border, extent[5] + border };
+
+  bool first = true;
+  for (int k = 0; k < 2; ++k)
+  {
+    const double kval = k ? hi[2] : lo[2];
+    for (int j = 0; j < 2; ++j)
+    {
+      const double jval = j ? hi[1] : lo[1];
+      for (int i = 0; i < 2; ++i)
+      {
+        const double ival = i ? hi[0] : lo[0];
+        double point[3];
+        for (int c = 0; c < 3; ++c)
+        {
+          point[c] = ival * spacing[0] * direction[c * 3] +
+            jval * spacing[1] * direction[c * 3 + 1] +
+            kval * spacing[2] * direction[c * 3 + 2] + origin[c];
+        }
+        if (first)
+        {
+          this->Bounds[0] = this->Bounds[1] = point[0];
+          this->Bounds[2] = this->Bounds[3] = point[1];
+          this->Bounds[4] = this->Bounds[5] = point[2];
+          first = false;
+        }
+        else
+        {
+          for (int c = 0; c < 3; ++c)
+          {
+            if (point[c] < this->Bounds[c * 2])
+            {
+              this->Bounds[c * 2] = point[c];
+            }
+            if (point[c] > this->Bounds[c * 2 + 1])
+            {
+              this->Bounds[c * 2 + 1] = point[c];
+            }
+          }
+        }
+      }
+    }
+  }
+  return this->Bounds;
+}
+
+//------------------------------------------------------------------------------
+void vtkMetalImageResliceMapper::SyncInputInformation()
+{
+  vtkImageData* input = this->GetInput();
+  if (!input)
+  {
+    return;
+  }
+  input->GetExtent(this->DataWholeExtent);
+  input->GetSpacing(this->DataSpacing);
+  input->GetOrigin(this->DataOrigin);
+  const double* direction = input->GetDirectionMatrix()->GetData();
+  std::memcpy(this->DataDirection, direction, 9 * sizeof(double));
+}
+
+//------------------------------------------------------------------------------
+bool vtkMetalImageResliceMapper::Update(int port)
+{
+  (void)port;
+  this->RenderInfoFresh = false;
+  this->PrepareResampleMode();
+  this->SyncInputInformation();
+
+  vtkRenderer* ren = this->GetCurrentRenderer();
+  vtkImageSlice* prop = this->GetCurrentProp();
+  if (ren && prop)
+  {
+    this->UpdateRenderInformation(ren, prop);
+    this->RenderInfoFresh = true;
+  }
+  this->UpdateTime.Modified();
+  return true;
+}
+
+//------------------------------------------------------------------------------
 void vtkMetalImageResliceMapper::Render(vtkRenderer* ren, vtkImageSlice* prop)
 {
   // Spike escape hatch: force the CPU implementation for reference captures.
@@ -976,6 +1076,7 @@ void vtkMetalImageResliceMapper::Render(vtkRenderer* ren, vtkImageSlice* prop)
   {
     this->GPUUsedLastRender = false;
     this->ResliceNeedUpdate = 1;
+    this->vtkImageResliceMapper::Update(-1);
     this->Superclass::Render(ren, prop);
     return;
   }
@@ -985,11 +1086,14 @@ void vtkMetalImageResliceMapper::Render(vtkRenderer* ren, vtkImageSlice* prop)
     this->GPUUsedLastRender = true;
     this->ResliceNeedUpdate = 0;
     this->TimeToDraw = 0.0001;
+    this->RenderInfoFresh = false;
     return;
   }
 
   this->GPUUsedLastRender = false;
   this->ResliceNeedUpdate = 1;
+  this->RenderInfoFresh = false;
+  this->vtkImageResliceMapper::Update(-1);
   this->Superclass::Render(ren, prop);
 }
 
@@ -1143,12 +1247,6 @@ bool vtkMetalImageResliceMapper::IsGPUCompatible(vtkRenderer* ren, vtkImageSlice
 }
 
 //------------------------------------------------------------------------------
-bool vtkMetalImageResliceMapper::Update(int port)
-{
-  return this->Superclass::Update(port);
-}
-
-//------------------------------------------------------------------------------
 bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop)
 {
   vtkMetalRenderWindow* renWin = ren ? vtkMetalRenderWindow::SafeDownCast(ren->GetRenderWindow())
@@ -1160,7 +1258,24 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
   id<MTLDevice> device = (id<MTLDevice>)renWin->GetMetalDevice();
   id<MTLRenderCommandEncoder> encoder =
     (id<MTLRenderCommandEncoder>)renWin->GetCurrentRenderCommandEncoder();
-  if (!device || !encoder || !this->IsGPUCompatible(ren, prop))
+  if (!device || !encoder)
+  {
+    return false;
+  }
+  if (!this->RenderInfoFresh)
+  {
+    if (vtkAlgorithmOutput* conn = this->GetInputConnection(0, 0))
+    {
+      if (vtkAlgorithm* producer = conn->GetProducer())
+      {
+        producer->Update();
+      }
+    }
+    this->SyncInputInformation();
+    this->UpdateRenderInformation(ren, prop);
+    this->RenderInfoFresh = true;
+  }
+  if (!this->IsGPUCompatible(ren, prop))
   {
     return false;
   }
