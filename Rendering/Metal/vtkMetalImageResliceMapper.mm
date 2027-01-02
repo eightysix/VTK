@@ -10,8 +10,10 @@
 #include "vtkAlgorithm.h"
 #include "vtkAlgorithmOutput.h"
 #include "vtkCamera.h"
+#include "vtkColorTransferFunction.h"
 #include "vtkDataArray.h"
 #include "vtkImageData.h"
+#include "vtkImageInterpolator.h"
 #include "vtkImageProperty.h"
 #include "vtkImageResliceToColors.h"
 #include "vtkImageSlice.h"
@@ -34,6 +36,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -58,7 +61,7 @@ struct MPRResliceUniforms
   simd_float4 volumeDims;  // xyz: dims, w unused
   simd_float4 params;      // x: slabCount, y: slabMode (0 min,1 max,2 mean,3 sum), z: trapezoid, w: scalarScale
   simd_float4 sampling;    // x: nearest (0 linear,1 nearest), y: border tolerance, z: scalarBias, w: opacity
-  simd_float4 textureInfo; // x: texture-to-scalar scale; yzw unused
+  simd_float4 textureInfo; // x: texture-to-scalar scale; y: scalar shift; zw unused
   simd_float4 lutInfo;     // x: mode (0 default gray,1 vtkLookupTable), y: rangeMin, z: rangeMax, w: lutAlpha
   simd_float4 lutInfo2;    // x: numColors, y: useBelow, z: logScale, w: unused
   simd_float4 lutBelow;    // rgba 0..1
@@ -284,8 +287,12 @@ public:
   id<MTLSamplerState> LinearSampler = nil;
   id<MTLSamplerState> NearestSampler = nil;
   id<MTLRenderPipelineState> Pipeline = nil;
+  id<MTLRenderPipelineState> DepthOnlyPipeline = nil;
   id<MTLBuffer> UniformBuffer = nil;
   int PipelineSampleCount = 0;
+  int DepthOnlyPipelineSampleCount = 0;
+  id<MTLDepthStencilState> OpaqueDepthState = nil;
+  id<MTLDepthStencilState> ReadOnlyDepthState = nil;
 
   vtkDataArray* CachedScalarArray = nullptr;
   vtkMTimeType CachedScalarMTime = 0;
@@ -303,6 +310,84 @@ public:
   int CachedLutDenseWidth = 0;
   int CachedLutIndexedMin = 0;
 
+  void EnsureDepthStates(id<MTLDevice> device)
+  {
+    if (this->OpaqueDepthState && this->ReadOnlyDepthState)
+    {
+      return;
+    }
+    @autoreleasepool
+    {
+      if (!this->OpaqueDepthState)
+      {
+        MTLDepthStencilDescriptor* desc = [[MTLDepthStencilDescriptor alloc] init];
+        desc.depthCompareFunction = MTLCompareFunctionLessEqual;
+        desc.depthWriteEnabled = YES;
+        this->OpaqueDepthState = [device newDepthStencilStateWithDescriptor:desc];
+        [desc release];
+      }
+      if (!this->ReadOnlyDepthState)
+      {
+        MTLDepthStencilDescriptor* desc = [[MTLDepthStencilDescriptor alloc] init];
+        desc.depthCompareFunction = MTLCompareFunctionLessEqual;
+        desc.depthWriteEnabled = NO;
+        this->ReadOnlyDepthState = [device newDepthStencilStateWithDescriptor:desc];
+        [desc release];
+      }
+    }
+  }
+
+  bool EnsurePipeline(
+    id<MTLDevice> device, id<MTLLibrary> library, int sampleCount, bool writeColor)
+  {
+    id<MTLRenderPipelineState>& slot = writeColor ? this->Pipeline : this->DepthOnlyPipeline;
+    int& cachedSampleCount =
+      writeColor ? this->PipelineSampleCount : this->DepthOnlyPipelineSampleCount;
+    if (slot && cachedSampleCount == sampleCount)
+    {
+      return true;
+    }
+    id<MTLFunction> vfn = [library newFunctionWithName:@"vertex_mpr_reslice_main"];
+    id<MTLFunction> ffn = [library newFunctionWithName:@"fragment_mpr_reslice_main"];
+    if (!vfn || !ffn)
+    {
+      [vfn release];
+      [ffn release];
+      return false;
+    }
+    MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.vertexFunction = vfn;
+    pd.fragmentFunction = ffn;
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    pd.colorAttachments[0].writeMask =
+      writeColor ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+    pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    pd.rasterSampleCount = static_cast<NSUInteger>(std::max(1, sampleCount));
+    pd.colorAttachments[0].blendingEnabled = YES;
+    pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    pd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+    pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    pd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+    NSError* err = nil;
+    id<MTLRenderPipelineState> pipeline =
+      [device newRenderPipelineStateWithDescriptor:pd error:&err];
+    [pd release];
+    [vfn release];
+    [ffn release];
+    if (!pipeline)
+    {
+      std::fprintf(stderr, "vtkMetalImageResliceMapper: MPR reslice pipeline: %s\n",
+        [[err localizedDescription] UTF8String]);
+      return false;
+    }
+    vtkMetalMRC::ReleaseAndNil(slot);
+    slot = pipeline;
+    cachedSampleCount = sampleCount;
+    return true;
+  }
+
   void Release()
   {
     vtkMetalMRC::ReleaseAndNil(this->VolumeTexture);
@@ -310,8 +395,12 @@ public:
     vtkMetalMRC::ReleaseAndNil(this->LinearSampler);
     vtkMetalMRC::ReleaseAndNil(this->NearestSampler);
     vtkMetalMRC::ReleaseAndNil(this->Pipeline);
+    vtkMetalMRC::ReleaseAndNil(this->DepthOnlyPipeline);
+    vtkMetalMRC::ReleaseAndNil(this->OpaqueDepthState);
+    vtkMetalMRC::ReleaseAndNil(this->ReadOnlyDepthState);
     vtkMetalMRC::ReleaseAndNil(this->UniformBuffer);
     this->PipelineSampleCount = 0;
+    this->DepthOnlyPipelineSampleCount = 0;
     this->CachedScalarArray = nullptr;
     this->CachedScalarMTime = 0;
     this->CachedDims[0] = this->CachedDims[1] = this->CachedDims[2] = 0;
@@ -428,7 +517,19 @@ bool vtkMetalImageResliceMapper::IsGPUCompatible(vtkRenderer* ren, vtkImageSlice
   {
     return false;
   }
+  if (this->Streaming)
+  {
+    return false;
+  }
   if (this->ImageReslice->GetInterpolationMode() == VTK_RESLICE_CUBIC)
+  {
+    return false;
+  }
+  vtkImageInterpolator* imageInterpolator =
+    vtkImageInterpolator::SafeDownCast(this->ImageReslice->GetInterpolator());
+  if (!imageInterpolator ||
+    (imageInterpolator->GetInterpolationMode() != VTK_NEAREST_INTERPOLATION &&
+      imageInterpolator->GetInterpolationMode() != VTK_LINEAR_INTERPOLATION))
   {
     return false;
   }
@@ -446,10 +547,6 @@ bool vtkMetalImageResliceMapper::IsGPUCompatible(vtkRenderer* ren, vtkImageSlice
     return false;
   }
   if (ren->GetSelector())
-  {
-    return false;
-  }
-  if (this->DepthEnable == 0 && !this->ColorEnable)
   {
     return false;
   }
@@ -472,12 +569,11 @@ bool vtkMetalImageResliceMapper::IsGPUCompatible(vtkRenderer* ren, vtkImageSlice
   {
     return false;
   }
-  if (!vtkLookupTable::SafeDownCast(lut) &&
-    std::strcmp(lut->GetClassName(), "vtkScalarsToColors") != 0)
+  vtkLookupTable* table = vtkLookupTable::SafeDownCast(lut);
+  if (lut->GetIndexedLookup() && !table)
   {
     return false;
   }
-  vtkLookupTable* table = vtkLookupTable::SafeDownCast(lut);
   const bool indexedLookup = table && table->GetIndexedLookup();
   if (lutUpdatedByPipeline && !indexedLookup)
   {
@@ -524,18 +620,28 @@ bool vtkMetalImageResliceMapper::Update(int port)
   // exposes ResampleToScreenPixelsOff to reduce CPU work; for a compatible GPU
   // render, keep the GPU path active by using the screen-resampled layout.
   bool restoreResampleFlag = false;
-  if (!this->ResampleToScreenPixels)
+  bool restoreAutoAdjustFlag = false;
+  if (this->IsGPUCompatible(this->GetCurrentRenderer(), this->GetCurrentProp()))
   {
-    if (this->IsGPUCompatible(this->GetCurrentRenderer(), this->GetCurrentProp()))
+    if (!this->ResampleToScreenPixels)
     {
       this->ResampleToScreenPixels = 1;
       restoreResampleFlag = true;
+    }
+    if (this->AutoAdjustImageQuality)
+    {
+      this->AutoAdjustImageQuality = 0;
+      restoreAutoAdjustFlag = true;
     }
   }
   bool ret = this->Superclass::Update(port);
   if (restoreResampleFlag)
   {
     this->ResampleToScreenPixels = 0;
+  }
+  if (restoreAutoAdjustFlag)
+  {
+    this->AutoAdjustImageQuality = 1;
   }
   return ret;
 }
@@ -554,6 +660,23 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
     (id<MTLRenderCommandEncoder>)renWin->GetCurrentRenderCommandEncoder();
   if (!device || !encoder || !this->InternalResampleToScreenPixels ||
     !this->IsGPUCompatible(ren, prop))
+  {
+    return false;
+  }
+
+  // Match vtkImageSliceMapper's stack passes without backing/background:
+  // pass 0 (Color/Depth off) draws nothing; pass 1 writes color only; pass 2
+  // writes depth only; the normal single-image pass writes both. Backing and
+  // background are rejected by IsGPUCompatible and stay on the CPU path.
+  const bool drawTexture = this->ColorEnable || this->DepthEnable;
+  if (!drawTexture)
+  {
+    return true;
+  }
+  const bool writeColor = this->ColorEnable || this->MatteEnable;
+  const bool writeDepth = this->DepthEnable;
+  id<MTLCommandQueue> queue = (id<MTLCommandQueue>)renWin->GetMetalQueue();
+  if (!queue)
   {
     return false;
   }
@@ -780,9 +903,57 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
           break;
         }
         case VTK_FLOAT:
-          format = MTLPixelFormatR32Float;
-          bytesPerPixel = 4;
+        {
+          const float* src = static_cast<const float*>(scalarPtr);
+          double minVal = VTK_DOUBLE_MAX;
+          double maxVal = -VTK_DOUBLE_MAX;
+          bool finite = true;
+          for (size_t i = 0; i < voxelCount; ++i)
+          {
+            const double v = static_cast<double>(src[i]);
+            if (!std::isfinite(v))
+            {
+              finite = false;
+              break;
+            }
+            minVal = std::min(minVal, v);
+            maxVal = std::max(maxVal, v);
+          }
+          const double dataSpan = maxVal - minVal;
+          const double lutSpan = std::fabs(range[1] - range[0]);
+          const char* disableCompact = std::getenv("VTK_METAL_RESLICE_NO_COMPACT_FLOAT");
+          const bool allowCompact =
+            !(disableCompact && disableCompact[0] != '\0' && disableCompact[0] != '0');
+          // Quantize float volumes to 16-bit normalized when the step is
+          // sub-LUT-bin (<= 1/1024 of the LUT window), halving the 3D texture
+          // memory (the dominant GPU memory cost for CT/MR study volumes).
+          // Keep full float32 when outliers/invalid values would make that lossy.
+          if (allowCompact && finite && dataSpan > 0.0 && std::isfinite(dataSpan) &&
+            dataSpan <= 1e30 && std::isfinite(lutSpan) && lutSpan > 0.0 &&
+            dataSpan <= 1024.0 * lutSpan)
+          {
+            stagingU16.resize(voxelCount);
+            const double inv = 65535.0 / dataSpan;
+            for (size_t i = 0; i < voxelCount; ++i)
+            {
+              long q = std::lround((static_cast<double>(src[i]) - minVal) * inv);
+              q = std::max<long>(0, std::min<long>(65535, q));
+              stagingU16[i] = static_cast<unsigned short>(q);
+            }
+            format = MTLPixelFormatR16Unorm;
+            bytesPerPixel = 2;
+            scale = static_cast<float>(dataSpan);
+            bias = static_cast<float>(minVal);
+            uploadPtr = stagingU16.data();
+          }
+          else
+          {
+            format = MTLPixelFormatR32Float;
+            bytesPerPixel = 4;
+            uploadPtr = scalarPtr;
+          }
           break;
+        }
         case VTK_UNSIGNED_INT:
         case VTK_INT:
         case VTK_DOUBLE:
@@ -916,24 +1087,52 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
     desc.depth = static_cast<NSUInteger>(dims[2]);
     desc.mipmapLevelCount = 1;
     desc.usage = MTLTextureUsageShaderRead;
-    desc.storageMode = MTLStorageModeShared;
+    desc.storageMode = MTLStorageModePrivate;
+    desc.allowGPUOptimizedContents = YES;
     id<MTLTexture> tex = [device newTextureWithDescriptor:desc];
     [desc release];
     if (!tex)
     {
       return false;
     }
-    MTLRegion region = MTLRegionMake3D(0, 0, 0,
-      static_cast<NSUInteger>(dims[0]), static_cast<NSUInteger>(dims[1]),
-      static_cast<NSUInteger>(dims[2]));
-    NSUInteger rowBytes = static_cast<NSUInteger>(dims[0]) * bytesPerPixel;
-    NSUInteger imageBytes = rowBytes * static_cast<NSUInteger>(dims[1]);
-    [tex replaceRegion:region
-           mipmapLevel:0
-                 slice:0
-             withBytes:uploadPtr
-           bytesPerRow:rowBytes
-         bytesPerImage:imageBytes];
+    const NSUInteger rowBytes = static_cast<NSUInteger>(dims[0]) * bytesPerPixel;
+    const NSUInteger imageBytes = rowBytes * static_cast<NSUInteger>(dims[1]);
+    const NSUInteger totalBytes = imageBytes * static_cast<NSUInteger>(dims[2]);
+    id<MTLBuffer> staging =
+      [device newBufferWithBytes:uploadPtr length:totalBytes options:MTLResourceStorageModeShared];
+    if (!staging)
+    {
+      [tex release];
+      return false;
+    }
+    id<MTLCommandBuffer> uploadCmd = [queue commandBuffer];
+    if (!uploadCmd)
+    {
+      [staging release];
+      [tex release];
+      return false;
+    }
+    id<MTLBlitCommandEncoder> blit = [uploadCmd blitCommandEncoder];
+    if (!blit)
+    {
+      [uploadCmd commit];
+      [staging release];
+      [tex release];
+      return false;
+    }
+    [blit copyFromBuffer:staging
+             sourceOffset:0
+      sourceBytesPerRow:rowBytes
+    sourceBytesPerImage:imageBytes
+             sourceSize:MTLSizeMake(static_cast<NSUInteger>(dims[0]),
+               static_cast<NSUInteger>(dims[1]), static_cast<NSUInteger>(dims[2]))
+              toTexture:tex
+       destinationSlice:0
+       destinationLevel:0
+      destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    [uploadCmd commit];
+    [staging release];
     vtkMetalMRC::ReleaseAndNil(this->Internals->VolumeTexture);
     this->Internals->VolumeTexture = tex;
     this->Internals->CachedScalarArray = scalars;
@@ -1105,9 +1304,88 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
   }
   else
   {
-    // base vtkScalarsToColors: grayscale ramp over range.
-    belowColor = simd_make_float4(0, 0, 0, 1);
-    aboveColor = simd_make_float4(1, 1, 1, 1);
+    // Any non-indexed vtkScalarsToColors (vtkColorTransferFunction, a custom
+    // LUT, or the base gray ramp): bake it into a 1D RGBA texture over the
+    // LUT's own range. The baked entries already include the LUT's global
+    // alpha, so lutAlpha stays 1 and the shader does not apply it twice.
+    const double* lutRangePtr = lut->GetRange();
+    lutRange[0] = lutRangePtr[0];
+    lutRange[1] = lutRangePtr[1];
+    if (!(lutRange[1] > lutRange[0]) || !std::isfinite(lutRange[0]) ||
+      !std::isfinite(lutRange[1]))
+    {
+      return false;
+    }
+    constexpr int kBakedColors = 4096;
+    lutMode = 1;
+    numColors = kBakedColors;
+    vtkColorTransferFunction* ctf = vtkColorTransferFunction::SafeDownCast(lut);
+    const bool bakedLog = ctf && ctf->GetScale() == VTK_CTF_LOG10 && lutRange[0] > 0.0;
+    lutScaleLog = bakedLog ? 1 : 0;
+    useBelowRangeColor = 0;
+    useAboveRangeColor = 0;
+    lutAlpha = 1.0;
+    bool needLutUpload = (this->Internals->LutTexture == nil ||
+      this->Internals->CachedLut != lut ||
+      this->Internals->CachedLutMTime != lut->GetMTime() ||
+      this->Internals->CachedLutColors != numColors ||
+      this->Internals->CachedLutMode != lutMode);
+    if (needLutUpload)
+    {
+      lut->Build();
+      const NSUInteger width = static_cast<NSUInteger>(numColors + 2);
+      MTLTextureDescriptor* lutDesc = [[MTLTextureDescriptor alloc] init];
+      lutDesc.textureType = MTLTextureType2D;
+      lutDesc.pixelFormat = MTLPixelFormatRGBA8Unorm;
+      lutDesc.width = width;
+      lutDesc.height = 1;
+      lutDesc.mipmapLevelCount = 1;
+      lutDesc.usage = MTLTextureUsageShaderRead;
+      lutDesc.storageMode = MTLStorageModeShared;
+      id<MTLTexture> tex = [device newTextureWithDescriptor:lutDesc];
+      [lutDesc release];
+      if (!tex)
+      {
+        return false;
+      }
+      std::vector<float> samples(width);
+      const double span = lutRange[1] - lutRange[0];
+      if (bakedLog)
+      {
+        const double log0 = std::log10(lutRange[0]);
+        const double logSpan = std::log10(lutRange[1]) - log0;
+        samples[0] = static_cast<float>(lutRange[0] * 0.1);
+        for (int i = 0; i < numColors; ++i)
+        {
+          samples[static_cast<size_t>(i + 1)] = static_cast<float>(
+            std::pow(10.0, log0 + (static_cast<double>(i) + 0.5) * logSpan / numColors));
+        }
+        samples[static_cast<size_t>(numColors + 1)] = static_cast<float>(lutRange[1] * 10.0);
+      }
+      else
+      {
+        samples[0] = static_cast<float>(lutRange[0] - span);
+        for (int i = 0; i < numColors; ++i)
+        {
+          samples[static_cast<size_t>(i + 1)] = static_cast<float>(
+            lutRange[0] + (static_cast<double>(i) + 0.5) * span / numColors);
+        }
+        samples[static_cast<size_t>(numColors + 1)] = static_cast<float>(lutRange[1] + span);
+      }
+      std::vector<unsigned char> pixels(static_cast<size_t>(width) * 4, 0);
+      lut->MapScalarsThroughTable(
+        samples.data(), pixels.data(), VTK_FLOAT, static_cast<int>(width), 1, VTK_RGBA);
+      MTLRegion reg = MTLRegionMake2D(0, 0, width, 1);
+      [tex replaceRegion:reg mipmapLevel:0 withBytes:pixels.data() bytesPerRow:width * 4];
+      vtkMetalMRC::ReleaseAndNil(this->Internals->LutTexture);
+      this->Internals->LutTexture = tex;
+      this->Internals->CachedLut = lut;
+      this->Internals->CachedLutMTime = lut->GetMTime();
+      this->Internals->CachedLutColors = numColors;
+      this->Internals->CachedLutMode = lutMode;
+      this->Internals->CachedLutDenseWidth = 0;
+      this->Internals->CachedLutIndexedMin = 0;
+    }
   }
   if (!this->Internals->LutTexture)
   {
@@ -1159,49 +1437,12 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
       return false;
     }
   }
-  if (!this->Internals->Pipeline || this->Internals->PipelineSampleCount != sampleCount)
+  id<MTLLibrary> library = (id<MTLLibrary>)renWin->GetSharedShaderLibrary();
+  if (!library || !this->Internals->EnsurePipeline(device, library, sampleCount, writeColor))
   {
-    id<MTLLibrary> library = (id<MTLLibrary>)renWin->GetSharedShaderLibrary();
-    if (!library)
-    {
-      return false;
-    }
-    id<MTLFunction> vfn = [library newFunctionWithName:@"vertex_mpr_reslice_main"];
-    id<MTLFunction> ffn = [library newFunctionWithName:@"fragment_mpr_reslice_main"];
-    if (!vfn || !ffn)
-    {
-      [vfn release];
-      [ffn release];
-      return false;
-    }
-    MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
-    pd.vertexFunction = vfn;
-    pd.fragmentFunction = ffn;
-    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-    pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-    pd.rasterSampleCount = static_cast<NSUInteger>(std::max(1, sampleCount));
-    pd.colorAttachments[0].blendingEnabled = YES;
-    pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
-    pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-    pd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
-    pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
-    pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-    pd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
-    NSError* err = nil;
-    id<MTLRenderPipelineState> pipeline =
-      [device newRenderPipelineStateWithDescriptor:pd error:&err];
-    [pd release];
-    [vfn release];
-    [ffn release];
-    if (!pipeline)
-    {
-      vtkErrorMacro(<< "MPR reslice pipeline: " << [[err localizedDescription] UTF8String]);
-      return false;
-    }
-    vtkMetalMRC::ReleaseAndNil(this->Internals->Pipeline);
-    this->Internals->Pipeline = pipeline;
-    this->Internals->PipelineSampleCount = sampleCount;
+    return false;
   }
+  this->Internals->EnsureDepthStates(device);
   if (!this->Internals->UniformBuffer)
   {
     this->Internals->UniformBuffer =
@@ -1252,7 +1493,8 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
     (this->ImageReslice->GetInterpolationMode() == VTK_RESLICE_NEAREST);
   u.sampling = simd_make_float4(nearest ? 1.0f : 0.0f, borderTol,
     this->Internals->ScalarBias, static_cast<float>(property->GetOpacity()));
-  u.textureInfo = simd_make_float4(this->Internals->ScalarScale, 0.0f, 0.0f, 0.0f);
+  u.textureInfo = simd_make_float4(this->Internals->ScalarScale,
+    static_cast<float>(this->ImageReslice->GetScalarShift()), 0.0f, 0.0f);
   u.lutInfo = simd_make_float4(static_cast<float>(lutMode),
     static_cast<float>(lutRange[0]), static_cast<float>(lutRange[1]),
     static_cast<float>(lutAlpha));
@@ -1309,11 +1551,16 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
 
   memcpy([this->Internals->UniformBuffer contents], &u, sizeof(u));
 
-  [encoder setRenderPipelineState:this->Internals->Pipeline];
-  if (!this->DepthEnable)
+  id<MTLRenderPipelineState> pipeline =
+    writeColor ? this->Internals->Pipeline : this->Internals->DepthOnlyPipeline;
+  [encoder setRenderPipelineState:pipeline];
+  if (writeDepth)
   {
-    // Keep renderer's bound depth state (opaque pass LessEqual/write=YES). A
-    // read-only state is not required for the initial scalar prototype.
+    [encoder setDepthStencilState:this->Internals->OpaqueDepthState];
+  }
+  else
+  {
+    [encoder setDepthStencilState:this->Internals->ReadOnlyDepthState];
   }
   [encoder setCullMode:MTLCullModeNone];
   [encoder setFragmentBuffer:this->Internals->UniformBuffer offset:0 atIndex:0];
@@ -1328,6 +1575,10 @@ bool vtkMetalImageResliceMapper::RenderGPU(vtkRenderer* ren, vtkImageSlice* prop
   id<MTLSamplerState> lutSampler = this->Internals->NearestSampler;
   [encoder setFragmentSamplerState:lutSampler atIndex:1];
   [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+  if (!writeDepth)
+  {
+    [encoder setDepthStencilState:this->Internals->OpaqueDepthState];
+  }
   return true;
 }
 

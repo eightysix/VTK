@@ -8737,7 +8737,7 @@ struct MPRResliceUniforms {
   float4 volumeDims;
   float4 params;        // x slabCount, y slabMode, z trapezoid, w scalarScale
   float4 sampling;      // x nearest, y borderTol, z scalarBias, w opacity
-  float4 textureInfo;   // x texture-to-scalar scale
+  float4 textureInfo;   // x texture-to-scalar scale, y scalar shift
   float4 lutInfo;       // x mode, y rangeMin, z rangeMax, w lutAlpha
   float4 lutInfo2;      // x numColors, y useBelow, z logScale, w useAbove
   float4 lutBelow;
@@ -8822,8 +8822,14 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
   float3 basePos = base4.xyz / base4.w;
 
   float4 clip = u.inputIndexToClip * float4(basePos, 1.0);
+  if (clip.w <= 0.0) {
+    discard_fragment();
+  }
   float depth = clip.z / clip.w;
-  out.depth = clamp(depth, 0.0, 1.0);
+  if (depth < 0.0 || depth > 1.0) {
+    discard_fragment();
+  }
+  out.depth = depth;
 
   if (isClipped(basePos, u.clipPlanes)) {
     discard_fragment();
@@ -8860,7 +8866,8 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
         continue;
       }
       float3 tc = (p - extentMin + 0.5) / dims;
-      float4 val = volumeTexture.sample(volumeSampler, tc) * u.textureInfo.x;
+      float4 raw = volumeTexture.sample(volumeSampler, tc) * u.textureInfo.x + u.sampling.z;
+      float4 val = (raw + float4(u.textureInfo.y)) * scalarScale;
       if (valid == 0) {
         firstVal = val;
         lastVal = val;
@@ -8881,7 +8888,6 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
     int mode = int(slabMode + 0.5);
     if (valid == 1) {
       value = firstVal;
-      if (mode == 3) { value *= scalarScale; }
     } else {
       float4 sum = trap ? (0.5 * firstVal + innerSum + 0.5 * lastVal)
                         : (firstVal + innerSum + lastVal);
@@ -8890,7 +8896,7 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
       else if (mode == 2) {
         value = sum / (trap ? float(valid - 1) : float(valid));
       } else {
-        value = sum * scalarScale;
+        value = sum;
       }
     }
     float r0 = u.lutInfo.y;
@@ -8925,7 +8931,7 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
     }
     float3 tc = (p - extentMin + 0.5) / dims;
     float raw = volumeTexture.sample(volumeSampler, tc).x;
-    float val = raw * u.textureInfo.x + u.sampling.z;
+    float val = (raw * u.textureInfo.x + u.sampling.z + u.textureInfo.y) * scalarScale;
     if (valid == 0) {
       firstVal = val;
       lastVal = val;
@@ -8948,7 +8954,6 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
   int mode = int(slabMode + 0.5);
   if (valid == 1) {
     value = firstVal;
-    if (mode == 3) { value = firstVal * scalarScale; }
   } else {
     float sum = trap ? (0.5 * firstVal + innerSum + 0.5 * lastVal)
                      : (firstVal + innerSum + lastVal);
@@ -8957,7 +8962,7 @@ fragment MPRResliceFragmentOut fragment_mpr_reslice_main(
     else if (mode == 2) {
       value = sum / (trap ? float(valid - 1) : float(valid));
     } else {
-      value = sum * scalarScale;
+      value = sum;
     }
   }
 

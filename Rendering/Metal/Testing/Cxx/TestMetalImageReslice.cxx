@@ -5,10 +5,13 @@
 // vtkImageResliceMapper path on scalar oblique MPR + slabs, then benchmark.
 
 #include "vtkCocoaMetalRenderWindow.h"
+#include "vtkColorTransferFunction.h"
+#include "vtkImageBSplineInterpolator.h"
 #include "vtkImageData.h"
 #include "vtkImageInterpolator.h"
 #include "vtkImageProperty.h"
 #include "vtkImageResliceMapper.h"
+#include "vtkImageResliceToColors.h"
 #include "vtkImageSlice.h"
 #include "vtkLookupTable.h"
 #include "vtkMetalCamera.h"
@@ -536,6 +539,24 @@ int main(int argc, char* argv[])
     }
   }
 
+  // Scalar shift/scale (applied per interpolated sample, including slab modes).
+  {
+    Harness h;
+    h.Init(smallVol, 256, 256);
+    Scenario sc{ "scalar-shift-scale", VTK_IMAGE_SLAB_MEAN, 10.0, false, false };
+    h.Configure(sc);
+    h.mapper->GetImageReslice()->SetScalarShift(50.0);
+    h.mapper->GetImageReslice()->SetScalarScale(0.75);
+    h.mapper->Modified();
+    Capture cpu, gpu;
+    SetCpuMode(true);
+    RenderAndCapture(h.renWin, cpu);
+    SetCpuMode(false);
+    RenderAndCapture(h.renWin, gpu);
+    h.RequireGPU(sc.Name);
+    Compare(sc.Name, cpu, gpu);
+  }
+
   // Colored background + partial opacity (app overlay style).
   {
     Harness h;
@@ -1044,6 +1065,190 @@ int main(int argc, char* argv[])
       h.RequireGPU(sc.Name);
       Compare(sc.Name, cpu, gpu);
     }
+  }
+
+  // vtkColorTransferFunction: arbitrary non-indexed LUT baked to a 1D GPU
+  // texture (global alpha applies once via the baked RGBA entries).
+  {
+    auto volume = MakeScalarVolumeRange(64, 56, 32, 0.9, 0.9, 1.1, VTK_FLOAT, 1.0, 1000.0);
+    vtkNew<vtkColorTransferFunction> ctf;
+    ctf->AddRGBPoint(100.0, 0.0, 0.0, 0.2);
+    ctf->AddRGBPoint(350.0, 1.0, 0.0, 0.0);
+    ctf->AddRGBPoint(650.0, 0.0, 1.0, 0.0);
+    ctf->AddRGBPoint(900.0, 0.0, 0.0, 1.0);
+    ctf->SetBelowRangeColor(0.0, 1.0, 0.0);
+    ctf->SetUseBelowRangeColor(1);
+    ctf->SetAboveRangeColor(1.0, 0.0, 1.0);
+    ctf->SetUseAboveRangeColor(1);
+    ctf->SetAlpha(0.8);
+    Harness h;
+    h.Init(volume, 256, 256);
+    h.scalarMin = 1.0;
+    h.scalarMax = 1000.0;
+    Scenario sc{ "color-transfer-function", VTK_IMAGE_SLAB_MAX, 10.0, false, false };
+    h.Configure(sc);
+    h.prop->SetLookupTable(ctf);
+    h.prop->UseLookupTableScalarRangeOn();
+    h.prop->Modified();
+    h.mapper->Modified();
+    Capture cpu, gpu;
+    SetCpuMode(true);
+    RenderAndCapture(h.renWin, cpu);
+    SetCpuMode(false);
+    RenderAndCapture(h.renWin, gpu);
+    h.RequireGPU(sc.Name);
+    Compare(sc.Name, cpu, gpu, 0.2);
+  }
+
+  // Log-scale color transfer function (baked samples must be log-spaced).
+  {
+    auto volume = MakeScalarVolumeRange(64, 56, 32, 1.0, 1.0, 1.0, VTK_FLOAT, 1.0, 1000.0);
+    Harness h;
+    h.Init(volume, 256, 256);
+    Scenario sc{ "ctf-log-scale", VTK_IMAGE_SLAB_MAX, 0.0, false, false };
+    h.Configure(sc);
+    vtkNew<vtkColorTransferFunction> ctf;
+    ctf->SetScaleToLog10();
+    ctf->AddRGBPoint(1.0, 0.0, 0.0, 1.0);
+    ctf->AddRGBPoint(10.0, 0.0, 1.0, 0.0);
+    ctf->AddRGBPoint(100.0, 1.0, 0.0, 0.0);
+    ctf->AddRGBPoint(1000.0, 1.0, 1.0, 1.0);
+    h.prop->SetLookupTable(ctf);
+    h.prop->UseLookupTableScalarRangeOn();
+    h.prop->Modified();
+    h.mapper->Modified();
+    Capture cpu, gpu;
+    SetCpuMode(true);
+    RenderAndCapture(h.renWin, cpu);
+    SetCpuMode(false);
+    RenderAndCapture(h.renWin, gpu);
+    h.RequireGPU(sc.Name);
+    Compare(sc.Name, cpu, gpu);
+  }
+
+  // Custom interpolator: a non-vtkImageInterpolator must stay on the CPU path
+  // rather than silently sampling nearest/linear on the GPU.
+  {
+    auto volume = MakeVolume(64, 56, 32, 0.9, 0.9, 1.1);
+    Harness h;
+    h.Init(volume, 256, 256);
+    Scenario sc{ "custom-bspline-interpolator-fallback", VTK_IMAGE_SLAB_MAX, 10.0, false, false };
+    h.Configure(sc);
+    vtkNew<vtkImageBSplineInterpolator> bspline;
+    h.mapper->SetInterpolator(bspline);
+    h.mapper->Modified();
+    Capture cpu, gpu;
+    SetCpuMode(true);
+    RenderAndCapture(h.renWin, cpu);
+    SetCpuMode(false);
+    RenderAndCapture(h.renWin, gpu);
+    if (h.mapper->GetGPUUsedLastRender())
+    {
+      std::cout << "  GPU PATH USED FOR UNSUPPORTED INTERPOLATOR: " << sc.Name << std::endl;
+      gFailed = true;
+    }
+    Compare(sc.Name, cpu, gpu, 0.2);
+  }
+
+  // AutoAdjustImageQuality defaults on; the GPU path must still render its
+  // screen-resampled result (not fall back to the CPU interactive layout).
+  {
+    auto volume = MakeVolume(64, 56, 32, 1.0, 1.0, 1.25);
+    Harness h;
+    h.Init(volume, 256, 256);
+    Scenario sc{ "auto-adjust-quality-gpu", VTK_IMAGE_SLAB_MAX, 10.0, false, false };
+    h.Configure(sc);
+    h.mapper->AutoAdjustImageQualityOn();
+    h.mapper->ResampleToScreenPixelsOn();
+    h.mapper->Modified();
+    h.slice->SetAllocatedRenderTime(0.1, h.ren);
+    Capture gpu;
+    SetCpuMode(false);
+    RenderAndCapture(h.renWin, gpu);
+    h.RequireGPU(sc.Name);
+    Capture cpu;
+    SetCpuMode(true);
+    h.mapper->AutoAdjustImageQualityOff();
+    h.mapper->Modified();
+    RenderAndCapture(h.renWin, cpu);
+    Compare(sc.Name, cpu, gpu);
+  }
+
+  // vtkImageStack pass semantics: pass 0 no-op, pass 1 color-only, pass 2
+  // depth-only. A colored background makes accidental color writes visible.
+  {
+    auto volume = MakeVolume(72, 64, 40, 1.0, 1.0, 1.25);
+    Harness h;
+    h.Init(volume, 256, 256);
+    h.ren->SetBackground(0.12, 0.18, 0.25);
+    Scenario sc{ "stack-pass", VTK_IMAGE_SLAB_MAX, 10.0, false, false };
+    h.Configure(sc);
+    const char* names[] = { "stack-pass0-matte-noop", "stack-pass1-color-only",
+      "stack-pass2-depth-only" };
+    for (int pass = 0; pass <= 2; ++pass)
+    {
+      h.slice->SetStackedImagePass(pass);
+      h.mapper->Modified();
+      Capture cpu, gpu;
+      SetCpuMode(false);
+      if (pass == 2)
+      {
+        // Depth-only pass must leave the color buffer untouched. The CPU
+        // reference (vtkMetalImageSliceMapper, used by the forced-CPU
+        // vtkImageResliceMapper) has no color-write mask, so compare against
+        // the background capture instead of that CPU path.
+        h.slice->VisibilityOff();
+        RenderAndCapture(h.renWin, cpu);
+        h.slice->VisibilityOn();
+        RenderAndCapture(h.renWin, gpu);
+      }
+      else
+      {
+        SetCpuMode(true);
+        RenderAndCapture(h.renWin, cpu);
+        SetCpuMode(false);
+        RenderAndCapture(h.renWin, gpu);
+      }
+      h.RequireGPU(names[pass]);
+      Compare(names[pass], cpu, gpu, 0.2);
+    }
+    h.slice->SetStackedImagePass(-1);
+  }
+
+  // Border and JumpToNearestSlice edge settings.
+  {
+    auto volume = MakeVolume(72, 64, 40, 1.0, 1.0, 1.25);
+    Harness h;
+    h.Init(volume, 256, 256);
+    Scenario sc{ "border-on", VTK_IMAGE_SLAB_MAX, 10.0, false, false };
+    h.Configure(sc);
+    h.mapper->BorderOn();
+    h.mapper->Modified();
+    Capture cpu, gpu;
+    SetCpuMode(true);
+    RenderAndCapture(h.renWin, cpu);
+    SetCpuMode(false);
+    RenderAndCapture(h.renWin, gpu);
+    h.RequireGPU(sc.Name);
+    Compare(sc.Name, cpu, gpu, 0.2);
+  }
+  {
+    auto volume = MakeVolume(72, 64, 40, 1.0, 1.0, 1.25);
+    Harness h;
+    h.Init(volume, 256, 256);
+    Scenario sc{ "jump-to-nearest-slice", VTK_IMAGE_SLAB_MAX, 0.0, false, false };
+    h.Configure(sc);
+    h.mapper->JumpToNearestSliceOn();
+    h.mapper->Modified();
+    h.cam->SetFocalPoint(35.5f, 31.5f, 25.9f);
+    h.ren->ResetCameraClippingRange();
+    Capture cpu, gpu;
+    SetCpuMode(true);
+    RenderAndCapture(h.renWin, cpu);
+    SetCpuMode(false);
+    RenderAndCapture(h.renWin, gpu);
+    h.RequireGPU(sc.Name);
+    Compare(sc.Name, cpu, gpu, 0.2);
   }
 
   // Benchmark: larger volume, 1024x1024, 10mm MIP.

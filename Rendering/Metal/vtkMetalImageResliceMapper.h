@@ -9,8 +9,14 @@
  * applies the same lookup table / window-level mapping as
  * vtkImageResliceToColors. Supports scalar and 2-4 component data, common scalar
  * types, slab modes, clipping planes, nonzero extents, separate window/level,
- * and linear/log/indexed lookup tables. Unsupported features fall back to the
- * CPU vtkImageResliceMapper implementation.
+ * linear/log/indexed lookup tables, arbitrary vtkScalarsToColors transfer
+ * functions (baked on upload), scalar shift/scale, and vtkImageStack
+ * color/depth/matte passes without backing. Float volumes are stored privately
+ * on the GPU with a shared staging-buffer blit; scalar float volumes whose
+ * quantized step is sub-LUT-bin are compacted to R16Unorm to halve GPU memory
+ * (set VTK_METAL_RESLICE_NO_COMPACT_FLOAT=1 to force float32). Unsupported
+ * features fall back to the CPU vtkImageResliceMapper implementation; the most
+ * recent render outcome is reported by GetGPUUsedLastRender().
  */
 
 #ifndef vtkMetalImageResliceMapper_h
